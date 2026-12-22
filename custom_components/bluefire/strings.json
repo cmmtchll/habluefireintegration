@@ -124,6 +124,24 @@
     }
   },
   "services": {
+    "discover_adapter": {
+      "name": "Discover adapter capabilities",
+      "description": "Return observed controllers and parameters, local read/action capabilities, cached GATT and validated startup state. Passive by default, including while Bluetooth is disabled. Active mode requests only allowlisted read-only PIDs on the existing ready connection; it never probes unknown commands, changes settings, or opens another connection. Missing responses mean unknown support, not absence. Interrupted scans return partial results.",
+      "fields": {
+        "entry_id": {
+          "name": "Config entry",
+          "description": "The loaded BlueFire adapter to inventory."
+        },
+        "active": {
+          "name": "Request fresh readings",
+          "description": "Disabled by default. Requires enabled Bluetooth and ready J1708 startup. Normal telemetry continues; recovery and other actions take priority."
+        },
+        "duration": {
+          "name": "Active collection budget",
+          "description": "Seconds, 1-600. Each PID collects for five seconds. Use 300 seconds to attempt the full current allowlist. Budget exhaustion returns partial results; passive-filter repair can continue afterward."
+        }
+      }
+    },
     "reconnect_bluetooth": {
       "name": "Reconnect Bluetooth",
       "description": "Release this adapter's BLE connection and start a fresh connection attempt, interrupting reconnect backoff. Bluetooth must be enabled. Does not reset the adapter, host radio or other devices.",

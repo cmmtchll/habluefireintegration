@@ -69,7 +69,9 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         CAPTURE_SECONDS, MAX_CAPTURE_SECONDS, MIN_CAPTURE_SECONDS,
     )
 
-    def loaded_runtime(call, *, requires_bluetooth=True):
+    def loaded_runtime(
+        call, *, requires_bluetooth=True, requires_idle=True,
+    ):
         entry = hass.config_entries.async_get_entry(call.data["entry_id"])
         if (
             entry is None
@@ -79,7 +81,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             raise ServiceValidationError(
                 "Select a loaded BlueFire config entry"
             )
-        if entry.runtime_data.inspecting:
+        if requires_idle and entry.runtime_data.inspecting:
             raise ServiceValidationError(
                 "Another BlueFire action is already running"
             )
@@ -88,6 +90,23 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
                 "Enable Bluetooth on the BlueFire device first"
             )
         return entry, entry.runtime_data
+
+    async def discover_adapter(call):
+        active = call.data.get("active", False)
+        _, runtime = loaded_runtime(
+            call, requires_bluetooth=active, requires_idle=active,
+        )
+        if runtime.receiver is None:
+            raise ServiceValidationError("BlueFire receiver is not running")
+        if active:
+            # Do not lock out the Bluetooth switch or recovery actions.
+            return await runtime.receiver.async_discover(
+                duration=call.data.get("duration", 30),
+            )
+        return {
+            "mode": "passive", "status": "cached_inventory",
+            **runtime.receiver.discovery_snapshot(),
+        }
 
     async def inspect_adapter(call):
         entry, runtime = loaded_runtime(call)
@@ -196,6 +215,18 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
             ) from err
         finally:
             runtime.inspecting = False
+
+    hass.services.async_register(
+        DOMAIN, "discover_adapter", discover_adapter,
+        schema=vol.Schema({
+            vol.Required("entry_id"): cv.string,
+            vol.Optional("active", default=False): bool,
+            vol.Optional("duration", default=30): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=600),
+            ),
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )
 
     hass.services.async_register(
         DOMAIN, "reconnect_bluetooth", reconnect_bluetooth,
@@ -404,7 +435,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     ))
     address = entry.data.get("address")
     if address:
-        # Passive advertisement tracking: RSSI/presence, never a connection.
+        # Advertisements never interrupt an active connection attempt.
         @callback
         def advertisement(service_info, change) -> None:
             health.advertisement(service_info.rssi, service_info.source)
@@ -412,6 +443,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         @callback
         def unavailable(service_info) -> None:
             health.unavailable()
+
+        @callback
+        def connectable_advertisement(service_info, change) -> None:
+            receiver.async_advertisement()
 
         last = bluetooth.async_last_service_info(
             hass, address, connectable=False
@@ -430,6 +465,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         ))
         entry.async_on_unload(bluetooth.async_track_unavailable(
             hass, unavailable, address, connectable=False
+        ))
+        entry.async_on_unload(bluetooth.async_register_callback(
+            hass, connectable_advertisement,
+            bluetooth.BluetoothCallbackMatcher(
+                address=address, connectable=True
+            ),
+            bluetooth.BluetoothScanningMode.PASSIVE,
         ))
     if mqtt.is_connected(hass):
         await mqtt_ready()

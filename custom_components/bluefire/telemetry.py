@@ -590,6 +590,20 @@ class MqttBridge:
         """Route complete normalized J1708/J1587 reports, not CAN frames."""
         await self.j1587.async_process_j1587(report)
 
+    def report_received(self, report: J1587Report | PgnReport) -> None:
+        """Protect received signals before deferred MQTT work can block."""
+        if isinstance(report, J1587Report):
+            target = self.j1587 if self.j1587 is not None else self
+            target._observed_signals.add((report.mid, report.pid))
+            target._last_received = target._clock()
+        elif report.source_address < 254 and report.data:
+            self._last_received = self._clock()
+            if report.data_page == 0 and len(report.data) == 8:
+                self._observed_signals.update(
+                    (report.source_address, item.spn)
+                    for item in self.entities if item.pgn == report.pgn
+                )
+
     async def async_process_j1708(self, datagram: bytes) -> None:
         """Accept a complete checksummed datagram from a driver/capture."""
         message = parse_j1708_message(datagram)

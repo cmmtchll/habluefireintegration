@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from types import SimpleNamespace
 import unittest
@@ -25,6 +26,157 @@ class JournalTests(unittest.IsolatedAsyncioTestCase):
             async_delay_save=Mock(), async_remove=AsyncMock(),
         )
         self.journal = IncidentJournal(self.store)
+
+    async def test_days_of_failed_attempts_retain_original_outage_after_reload(
+        self,
+    ):
+        for attempt in range(1000):
+            self.journal.session_update({
+                "attempt": attempt, "started_at": f"session-{attempt}",
+                "ended_at": f"end-{attempt}", "end_event": "disconnected",
+                "reason": "original link loss" if attempt == 0 else (
+                    "adapter not advertising"
+                ),
+            })
+            self.journal.new_session()
+            self.journal.record("connection_failure", {"attempt": attempt})
+        await self.journal.async_flush()
+        restored = IncidentJournal(self.store)
+        await restored.async_load()
+        data = restored.diagnostics()
+        self.assertEqual(len(data["sessions"]), 50)
+        self.assertEqual(len(data["incidents"]), INCIDENT_LIMIT)
+        outage, = data["outages"]
+        self.assertEqual(outage["first_reason"], "original link loss")
+        self.assertEqual(outage["failed_attempts"], 1000)
+        restored.session_update({
+            "attempt": 1, "started_at": "new-process-session",
+            "ready_at": "ready", "first_data_at": "received",
+        })
+        self.assertIsNone(restored.diagnostics()["outages"][0]["recovered_at"])
+        restored.session_update({
+            "attempt": 1, "started_at": "new-process-session",
+            "ready_at": "ready", "first_data_at": "received",
+            "first_published_at": "published",
+        })
+        await restored.async_flush()
+        self.assertEqual(self.disk["outages"][0]["recovered_at"], "published")
+        self.assertEqual(self.disk["outages"][0]["failed_attempts"], 1000)
+        self.assertEqual(len(self.disk["sessions"]), 50)
+
+    async def test_observations_do_not_starve_failure_persistence(self):
+        for _ in range(1000):
+            self.journal.observe_parameter(128, 190)
+        self.store.async_delay_save.assert_called_once()
+        self.assertEqual(self.store.async_delay_save.call_args.args[1], 60)
+        self.journal.record("gatt_failure", {"phase": "receiving"})
+        self.assertEqual(self.store.async_delay_save.call_count, 2)
+        self.assertEqual(self.store.async_delay_save.call_args.args[1], 1)
+        callback = self.store.async_delay_save.call_args.args[0]
+        await self.store.async_save(callback())
+        restored = IncidentJournal(self.store)
+        await restored.async_load()
+        observed, = restored.observed_parameters()
+        self.assertEqual(observed["reports"], 1000)
+        self.assertEqual(observed["pid"], 190)
+        self.assertEqual(
+            restored.diagnostics()["incidents"][0]["triggers"],
+            ["gatt_failure"],
+        )
+
+    async def test_two_second_recovery_bursts_do_not_erase_original_failure(
+        self,
+    ):
+        epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.journal.session_update({
+            "started_at": epoch.isoformat(), "ended_at": epoch.isoformat(),
+            "end_event": "disconnected", "reason": "original link loss",
+        })
+        for attempt in range(1, 101):
+            start = epoch + timedelta(seconds=attempt * 3)
+            record = {
+                "started_at": start.isoformat(),
+                "first_published_at": start.isoformat(),
+            }
+            self.journal.session_update(record)
+            record.update({
+                "ended_at": (start + timedelta(seconds=2)).isoformat(),
+                "end_event": "disconnected", "reason": "another short burst",
+            })
+            self.journal.session_update(record)
+        await self.journal.async_flush()
+        restored = IncidentJournal(self.store)
+        await restored.async_load()
+        outage, = restored.diagnostics()["outages"]
+        self.assertEqual(outage["first_reason"], "original link loss")
+        self.assertEqual(outage["failed_attempts"], 101)
+        self.assertEqual(outage["brief_recoveries"], 100)
+        self.assertIsNone(outage["recovered_at"])
+        self.assertEqual(outage["first_recovered_at"],
+                         (epoch + timedelta(seconds=3)).isoformat())
+
+    async def test_inventory_and_cancelled_scan_survive_without_raw_values(
+        self,
+    ):
+        for mid in range(128, 256):
+            for pid in (96, 174, 190, 194, 234):
+                self.journal.observe_parameter(mid, pid)
+        self.journal.discovery_completed({
+            "mode": "active", "status": "cancelled",
+            "attempted_pids": [234], "pending_pids": [237],
+            "readings": [{"value": "private controller identification"}],
+        })
+        self.journal.session_update({
+            "started_at": "initialized", "ready_at": "validated",
+            "startup": {
+                "stage": "ready", "firmware": [3, 23, 0],
+                "j1708_available": True, "profile": 3,
+                "authentication_payload": "do not persist this",
+            },
+        })
+        await self.journal.async_flush()
+        restored = IncidentJournal(self.store)
+        await restored.async_load()
+        data = restored.diagnostics()
+        self.assertEqual(len(data["observed_parameters"]), 512)
+        self.assertEqual(data["observations_dropped"], 128)
+        self.assertEqual(data["last_discovery"]["status"], "cancelled")
+        self.assertNotIn("private controller", json.dumps(self.disk))
+        self.assertEqual(restored.adapter_state()["firmware"], [3, 23, 0])
+        self.assertNotIn("authentication_payload", json.dumps(self.disk))
+        await restored.async_remove()
+        restored.observe_parameter(128, 190)
+        restored.session_update({"started_at": "late callback"})
+        restored.discovery_completed({"mode": "active"})
+        self.store.async_save.reset_mock()
+        await restored.async_flush()
+        self.store.async_save.assert_not_awaited()
+        self.assertEqual(restored.observed_parameters(), [])
+
+    async def test_metadata_size_limit_and_corrupt_inventory_fail_explicitly(
+        self,
+    ):
+        for field, value in (
+            ("observed_parameters", [{"mid": 128, "pid": 190}]),
+            ("observations_dropped", -1),
+            ("sessions", [None]), ("outages", [{"started_at": "bad"}]),
+            ("last_discovery", []),
+        ):
+            self.disk = {"incidents": [], field: value}
+            with self.assertRaisesRegex(ValueError, "Invalid"):
+                await IncidentJournal(self.store).async_load()
+        self.journal.session_update({"started_at": "original"})
+        self.journal.observe_parameter(128, 190)
+        self.journal.discovery_completed({
+            "mode": "active", "status": "partial",
+            "errors": [{"pid": 234, "error": "x" * 2000}],
+        })
+        with (
+            patch("custom_components.bluefire.incidents.INCIDENT_BYTES", 400),
+            self.assertLogs("custom_components.bluefire.incidents", "WARNING"),
+        ):
+            await self.journal.async_flush()
+            self.assertLessEqual(len(json.dumps(self.disk).encode()), 400)
 
     async def test_freezes_pre_window_coalesces_and_bounds_post_window(self):
         for sequence in range(BEFORE_LIMIT + 4):

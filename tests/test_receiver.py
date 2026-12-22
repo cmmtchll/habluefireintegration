@@ -4,6 +4,7 @@ import importlib
 import asyncio
 import json
 import sys
+from itertools import cycle
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -21,6 +22,506 @@ def module(name, **attributes):
 
 
 class ReceiverTests(unittest.IsolatedAsyncioTestCase):
+    async def run_ready_receiver(self, *, publish=None):
+        self.bridge.async_process_j1587.side_effect = publish
+        task = asyncio.create_task(self.receiver.async_run())
+
+        async def stop():
+            self.receiver.stop()
+            await asyncio.wait_for(task, 2)
+
+        self.addAsyncCleanup(stop)
+        async with asyncio.timeout(1):
+            while self.receiver._phase != "receiving":
+                if task.done():
+                    await task
+                await asyncio.sleep(0)
+        return task
+
+    def send_rpm(self, rpm=1000, *, mid=128):
+        self.receiver._notification_received(None, self.packet(
+            bytes((154, mid, 190, 2))
+            + int(rpm * 4).to_bytes(2, "little")
+        ))
+
+    async def send_j1587_and_wait(self, body):
+        received = self.receiver.health.counters["j1587_reports"]
+        self.receiver._notification_received(None, self.packet(body))
+        # Pace BLE ingestion, not MQTT: the broker may still be blocked.
+        async with asyncio.timeout(1):
+            while self.receiver.health.counters["j1587_reports"] <= received:
+                await asyncio.sleep(0)
+
+    async def test_failed_filter_repairs_keep_publishing_without_reauth(self):
+        self.configure_startup_session()
+        self.attach_incidents()
+        write = self.client.write_gatt_char.side_effect
+        repairs = 0
+
+        async def faulty_filter(characteristic, packet, *, response):
+            nonlocal repairs
+            body = packet[2:-1]
+            if body[0] == 155 and int.from_bytes(body[2:4], "big") == 96:
+                if self.receiver._startup.ready and body[4] == 0:
+                    repairs += 1
+                    if repairs < 4:
+                        raise self.bleak_error("Unlikely Error")
+                if body[4] == 1:
+                    self.receiver._notification_received(
+                        None, self.packet(bytes.fromhex("9a 80 60 01 64")),
+                    )
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = faulty_filter
+        with (
+            patch.object(self.api, "READ_WINDOW_SECONDS", 0.01),
+            patch.object(self.api, "RECONNECT_MIN", 0.01),
+        ):
+            task = await self.run_ready_receiver()
+            self.send_rpm()
+            await asyncio.sleep(0.01)
+            with self.assertRaisesRegex(
+                self.home_assistant_error, "restore passive",
+            ):
+                await self.receiver.async_read(96)
+            async with asyncio.timeout(1):
+                while repairs < 4 or self.receiver._pending_restores:
+                    self.send_rpm(1500)
+                    await asyncio.sleep(0.005)
+            self.send_rpm(2000)
+            async with asyncio.timeout(1):
+                while self.bridge.async_process_j1587.await_args.args[
+                    0
+                ].data != (8000).to_bytes(2, "little"):
+                    await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            self.client.disconnect.assert_not_awaited()
+            self.assertEqual(self.connect.await_count, 1)
+            self.assertEqual(self.startup_bodies.count(b"\x82\x00"), 1)
+            self.assertFalse(self.receiver._reconnect_event.is_set())
+            self.assertTrue(any(
+                "subscription_restore_failed" in record["triggers"]
+                for record in
+                self.receiver.incidents.diagnostics()["incidents"]
+            ))
+
+    async def test_stalled_optional_identity_does_not_stop_fresh_data(self):
+        self.configure_startup_session()
+        writing = asyncio.Event()
+        published = asyncio.Event()
+        write = self.client.write_gatt_char.side_effect
+
+        async def stall_identity(characteristic, packet, *, response):
+            body = packet[2:-1]
+            if body[0] == 155 and body[4] == 1:
+                writing.set()
+                await asyncio.Future()
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = stall_identity
+        with (
+            patch.object(self.api, "OPTIONAL_WORK_DELAY", 0),
+            patch.object(self.api, "BLE_OPERATION_TIMEOUT", 0.02),
+            patch.object(self.api, "RECONNECT_MIN", 0.01),
+        ):
+            task = await self.run_ready_receiver(
+                publish=lambda _: published.set(),
+            )
+            await asyncio.wait_for(writing.wait(), 1)
+            for rpm in range(1100, 1300, 10):
+                published.clear()
+                self.send_rpm(rpm)
+                await asyncio.wait_for(published.wait(), 1)
+                await asyncio.sleep(0.003)
+            self.assertGreater(
+                self.bridge.async_process_j1587.await_count, 10,
+            )
+            self.assertTrue(self.receiver._startup.ready)
+            self.assertFalse(task.done())
+            self.assertEqual(self.connect.await_count, 1)
+            self.client.disconnect.assert_not_awaited()
+            self.assertGreater(
+                self.receiver.health.counters["connection_errors"], 0,
+            )
+
+    async def test_traffic_resuming_during_failed_probe_does_not_reset_link(
+        self,
+    ):
+        self.configure_startup_session()
+        write = self.client.write_gatt_char.side_effect
+        receiving = self.receiver._receive_is_recent
+        probed = False
+
+        async def late_failure(characteristic, packet, *, response):
+            nonlocal probed
+            if packet[2:-1] == b"\x07" and self.receiver._startup.ready:
+                probed = True
+                self.send_rpm(1800)
+                raise self.bleak_error("Probe write failed after data resumed")
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = late_failure
+        with (
+            patch("custom_components.bluefire.startup.KEEPALIVE_INTERVAL",
+                  0.005),
+            patch.object(self.api, "RECONNECT_MIN", 0.01),
+            patch.object(self.receiver, "_receive_is_recent",
+                         side_effect=lambda: probed and receiving()),
+        ):
+            task = await self.run_ready_receiver()
+            async with asyncio.timeout(1):
+                while not self.receiver.health.counters["connection_errors"]:
+                    await asyncio.sleep(0)
+                while self.bridge.async_process_j1587.await_args.args[
+                    0
+                ].data != (7200).to_bytes(2, "little"):
+                    await asyncio.sleep(0)
+            self.assertTrue(self.receiver._startup.ready)
+            self.assertFalse(task.done())
+            self.assertEqual(self.connect.await_count, 1)
+            self.client.disconnect.assert_not_awaited()
+
+    async def test_ready_filter_rejection_keeps_other_parameters_streaming(
+        self,
+    ):
+        self.configure_startup_session()
+        self.attach_incidents()
+        task = await self.run_ready_receiver()
+        self.receiver._notification_received(
+            None, self.packet(b"\x9b\x00"),
+        )
+        self.send_rpm(2200)
+        async with asyncio.timeout(1):
+            while self.bridge.async_process_j1587.await_args is None or (
+                self.bridge.async_process_j1587.await_args.args[0].data
+                != (8800).to_bytes(2, "little")
+            ):
+                await asyncio.sleep(0)
+        self.assertEqual(self.receiver._startup.subscription_rejections, 1)
+        self.assertTrue(self.receiver._startup.ready)
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+        self.assertIn("subscription_rejected", self.receiver.incidents.
+                      diagnostics()["incidents"][0]["triggers"])
+
+    async def test_broker_hang_coalesces_backlog_and_delivers_latest_rpm(self):
+        self.configure_startup_session()
+        self.attach_incidents()
+        publishing = asyncio.Event()
+        release = asyncio.Event()
+        messages = {}
+
+        async def publish(topic, payload, retain):
+            if not publishing.is_set():
+                publishing.set()
+                await release.wait()
+            messages[topic] = payload
+
+        self.receiver.bridge = MqttBridge("coach", publish)
+        task = await self.run_ready_receiver()
+        self.addCleanup(release.set)
+        await asyncio.wait_for(publishing.wait(), 1)
+        for index in range(500):
+            await self.send_j1587_and_wait(
+                bytes((154, 128, 190, 2))
+                + ((1000 + index) * 4).to_bytes(2, "little"),
+            )
+        async with asyncio.timeout(1):
+            while self.receiver.health.counters["j1587_reports"] < 501:
+                await asyncio.sleep(0)
+        self.assertFalse(self.receiver._overflow.is_set())
+        self.assertEqual(len(self.receiver._publications), 1)
+        self.assertEqual(messages, {})
+        self.assertTrue(self.receiver._startup.ready)
+        self.client.disconnect.assert_not_awaited()
+        release.set()
+        async with asyncio.timeout(1):
+            topic = "vehicle/coach/j1587/128/pid/190"
+            while topic not in messages or (
+                json.loads(messages[topic])["value"] != 1499
+            ):
+                await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        session, = self.receiver.incidents.diagnostics()["sessions"]
+        self.assertLessEqual(session["first_data_at"],
+                             session["first_published_at"])
+
+    async def test_mqtt_failure_and_timeout_do_not_reconnect_ble(self):
+        self.configure_startup_session()
+        calls = 0
+        delivered = asyncio.Event()
+
+        async def failing_broker(report):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise self.home_assistant_error("Broker offline")
+            if calls == 2:
+                await asyncio.Future()
+            delivered.set()
+
+        with (
+            patch.object(self.api, "MQTT_PUBLISH_TIMEOUT", 0.01),
+            patch.object(self.api, "RECONNECT_MIN", 0.01),
+        ):
+            task = await self.run_ready_receiver(publish=failing_broker)
+            async with asyncio.timeout(1):
+                while not delivered.is_set():
+                    self.send_rpm(2000)
+                    await asyncio.sleep(0.005)
+            self.assertGreaterEqual(
+                self.receiver.health.counters["mqtt_errors"], 2,
+            )
+            self.assertTrue(self.receiver._startup.ready)
+            self.assertFalse(task.done())
+            self.assertEqual(self.connect.await_count, 1)
+            self.client.disconnect.assert_not_awaited()
+
+    async def test_discovery_budget_cancels_stalled_write_and_repairs_filter(
+        self,
+    ):
+        self.configure_startup_session()
+        self.attach_incidents()
+        write = self.client.write_gatt_char.side_effect
+
+        async def stall_request(characteristic, packet, *, response):
+            body = packet[2:-1]
+            if body[0] == 155 and body[4] == 1:
+                if int.from_bytes(body[2:4], "big") == 234:
+                    await asyncio.Future()
+                else:
+                    self.receiver._notification_received(
+                        None, self.packet(bytes.fromhex("9a 80 60 01 64")),
+                    )
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = stall_request
+        task = await self.run_ready_receiver()
+        result = await asyncio.wait_for(
+            self.receiver.async_discover(duration=0.02), 0.2,
+        )
+        self.assertEqual(result["status"], "budget_exhausted")
+        self.assertFalse(self.receiver._discovery_active)
+        with patch.object(self.api, "READ_WINDOW_SECONDS", 0.01):
+            reading = await asyncio.wait_for(
+                self.receiver.async_read(96), 0.2,
+            )
+        self.assertEqual(reading["reports"][0]["signals"][0]["value"], 50)
+        async with asyncio.timeout(1):
+            while self.receiver._pending_restores:
+                await asyncio.sleep(0)
+        self.assertTrue(self.receiver._startup.ready)
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+
+    async def test_link_loss_cancels_discovery_write_without_old_client_io(
+        self,
+    ):
+        self.configure_startup_session()
+        write = self.client.write_gatt_char.side_effect
+        pending = asyncio.Event()
+
+        async def stall_request(characteristic, packet, *, response):
+            body = packet[2:-1]
+            if body[0] == 155 and body[4] == 1:
+                pending.set()
+                await asyncio.Future()
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = stall_request
+        task = await self.run_ready_receiver()
+        scan = asyncio.create_task(self.receiver.async_discover(duration=30))
+        await asyncio.wait_for(pending.wait(), 1)
+        self.connect.await_args.kwargs["disconnected_callback"](self.client)
+        result = await asyncio.wait_for(scan, 0.2)
+        self.assertEqual(result["status"], "interrupted")
+        self.assertIn("disconnected", result["errors"][0]["error"])
+        self.assertEqual(len(result["attempted_pids"]), 1)
+        self.assertIsNone(self.receiver._read_waiter)
+        self.receiver.stop()
+        await asyncio.wait_for(task, 1)
+        writes = self.client.write_gatt_char.await_count
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.client.write_gatt_char.await_count, writes)
+        self.assertEqual(self.connect.await_count, 1)
+
+    async def test_silent_discovery_preserves_telemetry_and_unknowns(self):
+        self.configure_startup_session()
+        self.attach_incidents()
+        task = await self.run_ready_receiver()
+        self.receiver._notification_received(None, self.packet(
+            bytes.fromhex("9a be ae 02 ff ff"),
+        ))
+        with patch.object(self.api, "READ_WINDOW_SECONDS", 0.001):
+            report = await asyncio.wait_for(
+                self.receiver.async_discover(duration=3), 2,
+            )
+        self.assertEqual(report["status"], "partial")
+        self.assertEqual(report["pending_pids"], [])
+        self.assertTrue(report["errors"])
+        self.assertTrue(all(
+            error["support"] == "unknown" for error in report["errors"]
+        ))
+        controller, = [
+            item for item in report["controllers"] if item["mid"] == 190
+        ]
+        self.assertEqual(controller["parameters"][0]["pid"], 174)
+        self.assertTrue(controller["parameters"][0]["observed_this_session"])
+        self.assertNotIn("data", controller["parameters"][0])
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+        self.assertFalse(self.receiver._reconnect_event.is_set())
+        snapshot = self.receiver.incidents.diagnostics()
+        self.assertEqual(snapshot["last_discovery"]["status"], "partial")
+        self.assertNotIn("readings", snapshot["last_discovery"])
+
+    async def test_manual_read_preempts_discovery_and_repairs_old_filter(self):
+        self.configure_startup_session()
+        write = self.client.write_gatt_char.side_effect
+        pending = asyncio.Event()
+
+        async def requests(characteristic, packet, *, response):
+            body = packet[2:-1]
+            if body[0] == 155 and body[4] == 1:
+                if int.from_bytes(body[2:4], "big") == 234:
+                    pending.set()
+                    await asyncio.Future()
+                else:
+                    self.receiver._notification_received(
+                        None, self.packet(bytes.fromhex("9a 80 60 01 64")),
+                    )
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = requests
+        task = await self.run_ready_receiver()
+        scan = asyncio.create_task(self.receiver.async_discover(duration=30))
+        await asyncio.wait_for(pending.wait(), 1)
+        with self.assertRaisesRegex(self.home_assistant_error, "already"):
+            await self.receiver.async_discover(duration=1)
+        with patch.object(self.api, "READ_WINDOW_SECONDS", 0.01):
+            result = await asyncio.wait_for(self.receiver.async_read(96), 0.2)
+        self.assertEqual(result["reports"][0]["signals"][0]["value"], 50)
+        self.assertEqual((await scan)["status"], "interrupted")
+        async with asyncio.timeout(1):
+            while self.receiver._pending_restores:
+                await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+
+    async def test_large_discovery_response_is_truncated_not_radio_reset(self):
+        self.configure_startup_session()
+        write = self.client.write_gatt_char.side_effect
+
+        async def identity(characteristic, packet, *, response):
+            body = packet[2:-1]
+            if body[0] == 155 and body[4] == 1 and (
+                int.from_bytes(body[2:4], "big") == 234
+            ):
+                reply = self.packet(bytes((154, 128, 234, 200)) + b"X" * 200)
+                for offset in range(0, len(reply), 20):
+                    self.receiver._notification_received(
+                        None, reply[offset:offset + 20],
+                    )
+            await write(characteristic, packet, response=response)
+
+        self.client.write_gatt_char.side_effect = identity
+        task = await self.run_ready_receiver()
+        with (
+            patch.object(self.api, "READ_WINDOW_SECONDS", 0.01),
+            patch.object(self.api, "DISCOVERY_READINGS_BYTES", 256),
+        ):
+            result = await self.receiver.async_discover(duration=0.04)
+        self.assertIn(234, result["readings_truncated"])
+        self.assertFalse(any(
+            item["pid"] == 234 for item in result["readings"]
+        ))
+        self.assertFalse(task.done())
+        self.assertTrue(self.receiver._startup.ready)
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+
+    async def test_mqtt_unique_source_overload_is_bounded_without_ble_reset(
+        self,
+    ):
+        self.configure_startup_session()
+        pending = asyncio.Event()
+        release = asyncio.Event()
+        delivered = asyncio.Event()
+
+        async def broker(report):
+            if not pending.is_set():
+                pending.set()
+                await release.wait()
+            if report.mid == 128 and report.data == b"\xe0\x2e":
+                delivered.set()
+
+        task = await self.run_ready_receiver(publish=broker)
+        self.addCleanup(release.set)
+        await asyncio.wait_for(pending.wait(), 1)
+        for mid in range(128, 256):
+            for body in (
+                bytes((154, mid, 190, 2, 160, 15)),
+                bytes((154, mid, 96, 1, 100)),
+            ):
+                await self.send_j1587_and_wait(body)
+        async with asyncio.timeout(1):
+            while self.receiver.health.counters["j1587_reports"] < 257:
+                await asyncio.sleep(0)
+        self.assertLessEqual(len(self.receiver._publications), 128)
+        self.assertGreater(self.receiver._publication_drops, 0)
+        self.assertFalse(self.receiver._overflow.is_set())
+        self.bridge.async_process_j1587.assert_awaited_once()
+        release.set()
+        self.send_rpm(3000)
+        await asyncio.wait_for(delivered.wait(), 1)
+        self.assertFalse(task.done())
+        self.assertEqual(self.connect.await_count, 1)
+        self.client.disconnect.assert_not_awaited()
+
+    async def test_cleanup_cannot_remove_reports_waiting_behind_stalled_mqtt(
+        self,
+    ):
+        self.configure_startup_session()
+        pending = asyncio.Event()
+        release = asyncio.Event()
+
+        async def broker(*args):
+            if not pending.is_set():
+                pending.set()
+                await release.wait()
+
+        self.receiver.bridge = MqttBridge(
+            "coach", broker, known_j1587=[[128, 190], [128, 96]],
+        )
+        task = await self.run_ready_receiver()
+        self.addCleanup(release.set)
+        await asyncio.wait_for(pending.wait(), 1)
+        self.receiver._notification_received(
+            None, self.packet(bytes.fromhex("9a 80 60 01 64")),
+        )
+        async with asyncio.timeout(1):
+            while self.receiver.health.counters["j1587_reports"] < 2:
+                await asyncio.sleep(0)
+        confirm = AsyncMock()
+        cleanup = asyncio.create_task(
+            self.receiver.bridge.async_cleanup_unobserved(
+                confirm, dry_run=False,
+            ),
+        )
+        await asyncio.sleep(0)
+        self.assertFalse(cleanup.done())
+        release.set()
+        result = await asyncio.wait_for(cleanup, 1)
+        self.assertEqual(result["count"], 0)
+        confirm.assert_not_awaited()
+        self.assertFalse(task.done())
+        self.client.disconnect.assert_not_awaited()
+
     def attach_incidents(self, *, raw=False):
         store = SimpleNamespace(
             async_load=AsyncMock(return_value=None), async_save=AsyncMock(),
@@ -170,7 +671,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [operation["operation"] for operation in
              final["cleanup_operations"]],
-            ["stop_notify", "stop_notify", "disconnect"],
+            ["disconnect"],
         )
 
     async def test_notification_timing_fifo_keeps_fetched_item_with_full_queue(
@@ -209,9 +710,11 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             )
             record, = self.receiver.incidents.diagnostics()["incidents"]
             context = record["context"]
-            self.assertEqual(context["processing"]["status"], "publishing")
             self.assertEqual(
-                context["processing"]["publish_status"], "pending",
+                context["mqtt_publishing"]["status"], "publishing",
+            )
+            self.assertEqual(
+                context["mqtt_publishing"]["publish_status"], "pending",
             )
             self.assertGreaterEqual(
                 context["processing"]["queue_wait_s"], 0,
@@ -225,7 +728,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 if operation["request"] is not None
             ]
             self.assertTrue(any(r["interval_ms"] == 1000 for r in requests))
-            self.assertTrue(any(r["mode"] == "on_request" for r in requests))
+            self.assertFalse(any(r["mode"] == "on_request" for r in requests))
         finally:
             self.receiver.stop()
             release.set()
@@ -427,6 +930,9 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
             ),
             patch.object(self.api, "READ_WINDOW_SECONDS", 0.2),
+            patch.object(
+                self.receiver, "_receive_is_recent", return_value=False,
+            ),
         ):
             task = asyncio.create_task(self.receiver.async_run())
             try:
@@ -524,6 +1030,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.receiver._startup = SimpleNamespace(
             ready=True, async_read=AsyncMock(side_effect=read),
             disconnected=Mock(),
+            diagnostics=Mock(return_value={"stage": "ready"}),
         )
         timer = patch.object(self.api, "READ_WINDOW_SECONDS", 0.02)
         timer.start()
@@ -897,6 +1404,8 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.bridge = SimpleNamespace(
+            report_received=Mock(),
+            diagnostics=Mock(return_value={}),
             async_disconnected=AsyncMock(),
             async_process_pgn_report=AsyncMock(),
             async_process_j1587=AsyncMock(),
@@ -1158,7 +1667,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.bleak_error):
             await self.receiver._async_receive_session()
         self.client.start_notify.assert_awaited_once()
-        self.client.stop_notify.assert_awaited_once()
+        self.client.stop_notify.assert_not_awaited()
         self.client.write_gatt_char.assert_not_awaited()
 
     async def test_indicate_characteristics_are_supported(self):
@@ -1210,7 +1719,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             }],
         )
         self.bridge.async_process_pgn_report.assert_awaited_once()
-        self.client.stop_notify.assert_awaited_once_with(characteristic)
+        self.client.stop_notify.assert_not_awaited()
         self.client.disconnect.assert_awaited_once()
 
     async def test_diagnostic_pause_closes_connection_without_offline_publish(
@@ -1354,6 +1863,295 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["event"], "disconnected")
         self.assertEqual(events[-1]["reason"], "disconnected")
 
+    async def test_weeks_offline_preserve_retries_and_fast_recovery(self):
+        clock = [100.0]
+        delays = []
+
+        async def session():
+            attempt = self.receiver._async_receive_session.await_count
+            if attempt == 4:
+                self.receiver._connection_event("connected")
+            if attempt == 6:
+                self.receiver.stop()
+            raise self.bleak_error("unavailable")
+
+        async def sleep(delay):
+            delays.append(delay)
+            clock[0] += delay
+            if len(delays) <= 3:
+                clock[0] += 7 * 24 * 60 * 60
+
+        self.receiver._async_receive_session = AsyncMock(side_effect=session)
+        with (
+            patch.object(self.api, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.api.asyncio, "sleep", side_effect=sleep),
+            self.assertLogs(self.module_name, level="WARNING"),
+        ):
+            await self.receiver.async_run()
+        self.assertEqual(delays, [2, 4, 8, 2, 2])
+        self.assertGreater(clock[0], 21 * 24 * 60 * 60)
+
+    async def test_offline_backoff_is_capped_and_fresh_advertisement_wakes_it(
+        self,
+    ):
+        clock = [100.0]
+        waiting = asyncio.Event()
+        delays = []
+
+        async def session():
+            if self.receiver._async_receive_session.await_count == 7:
+                self.receiver.stop()
+            raise self.bleak_error("unavailable")
+
+        async def sleep(delay):
+            delays.append(delay)
+            clock[0] += 1 if len(delays) == 6 else delay
+            if len(delays) == 6:
+                waiting.set()
+                await asyncio.Future()
+
+        self.receiver._async_receive_session = AsyncMock(side_effect=session)
+        with (
+            patch.object(self.api, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.api.asyncio, "sleep", side_effect=sleep),
+            self.assertLogs(self.module_name, level="WARNING"),
+        ):
+            task = asyncio.create_task(self.receiver.async_run())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                self.receiver.async_advertisement()
+                await asyncio.wait_for(task, 1)
+            finally:
+                self.receiver.stop()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(delays, [2, 4, 8, 16, 32, 60, 1])
+        self.assertIn("retry_woken", [
+            item["event"] for item in self.receiver._connection_events
+        ])
+
+    async def test_advertisements_respect_pause_stop_and_minimum_retry_gap(
+        self,
+    ):
+        self.receiver._retry_started = 100
+        task = asyncio.create_task(asyncio.Event().wait())
+        self.receiver._retry_task = task
+        try:
+            with patch.object(self.api, "monotonic", return_value=101):
+                self.receiver.async_advertisement()
+                self.assertEqual(task.cancelling(), 0)
+                self.assertTrue(self.receiver._retry_advertisement.is_set())
+                self.receiver._retry_advertisement.clear()
+            with patch.object(self.api, "monotonic", return_value=102):
+                self.receiver._paused = True
+                self.receiver.async_advertisement()
+                self.assertEqual(task.cancelling(), 0)
+                self.assertFalse(self.receiver._retry_advertisement.is_set())
+                self.receiver._paused = False
+                self.receiver._closed = True
+                self.receiver.async_advertisement()
+                self.assertEqual(task.cancelling(), 0)
+                self.assertFalse(self.receiver._retry_advertisement.is_set())
+                self.receiver._closed = False
+                self.receiver.async_advertisement()
+                self.assertTrue(self.receiver._retry_advertisement.is_set())
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.receiver._retry_task = None
+        self.receiver.async_advertisement()
+
+    async def test_cleanup_time_counts_toward_two_second_retry_budget(self):
+        clock = [100.0]
+
+        async def session():
+            if self.receiver._async_receive_session.await_count == 2:
+                self.receiver.stop()
+            self.receiver._recovery_started = clock[0]
+            clock[0] += 0.6
+            raise self.bleak_error("link lost")
+
+        async def offline():
+            clock[0] += 0.4
+
+        self.receiver._async_receive_session = AsyncMock(side_effect=session)
+        self.bridge.async_disconnected.side_effect = offline
+        with (
+            patch.object(self.api, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.api.asyncio, "sleep", new=AsyncMock()) as sleep,
+            self.assertLogs(self.module_name, level="WARNING"),
+        ):
+            await self.receiver.async_run()
+        sleep.assert_awaited_once_with(1)
+
+    async def test_stalled_offline_publish_does_not_block_reconnect(self):
+        async def session():
+            if self.receiver._async_receive_session.await_count == 2:
+                self.receiver.stop()
+            raise self.bleak_error("link lost")
+
+        async def offline():
+            await asyncio.Future()
+
+        self.receiver._async_receive_session = AsyncMock(side_effect=session)
+        self.bridge.async_disconnected.side_effect = offline
+        with (
+            patch.object(self.api, "MQTT_DISCONNECT_TIMEOUT", 0.01),
+            patch.object(self.api.asyncio, "sleep", new=AsyncMock()),
+            self.assertLogs(self.module_name, level="WARNING"),
+        ):
+            await asyncio.wait_for(self.receiver.async_run(), 0.5)
+        self.assertEqual(self.receiver._async_receive_session.await_count, 2)
+        self.assertEqual(self.receiver.health.counters["mqtt_errors"], 2)
+
+    async def test_advertisement_cannot_delay_an_already_fast_retry(self):
+        clock = [100.0]
+        waiting = asyncio.Event()
+        delays = []
+        attempts = []
+
+        async def session():
+            attempts.append(clock[0])
+            if len(attempts) == 2:
+                self.receiver.stop()
+            self.receiver._recovery_started = clock[0]
+            clock[0] += 1
+            raise self.bleak_error("link lost")
+
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays) == 1:
+                clock[0] += 0.25
+                waiting.set()
+                await asyncio.Future()
+            clock[0] += delay
+
+        self.receiver._async_receive_session = AsyncMock(side_effect=session)
+        with (
+            patch.object(self.api, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(self.api.asyncio, "sleep", side_effect=sleep),
+            self.assertLogs(self.module_name, level="WARNING"),
+        ):
+            task = asyncio.create_task(self.receiver.async_run())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                self.receiver.async_advertisement()
+                await asyncio.wait_for(task, 1)
+            finally:
+                self.receiver.stop()
+                await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual(delays, [1, 0.75])
+        self.assertEqual(attempts, [100, 102])
+
+    async def test_link_loss_aborts_write_and_ignores_old_callbacks(
+        self,
+    ):
+        self.configure_startup_session()
+        self.receiver._connection_event("connecting")
+        writing = asyncio.Event()
+        states = []
+        self.receiver.health.add_listener(
+            lambda: states.append(self.receiver.connected)
+        )
+
+        async def write(*_args, **_kwargs):
+            writing.set()
+            await asyncio.Future()
+
+        self.client.write_gatt_char.side_effect = write
+        task = asyncio.create_task(self.receiver._async_receive_session())
+        try:
+            await asyncio.wait_for(writing.wait(), 1)
+            self.assertEqual(states, [True])
+            callback = self.connect.await_args.kwargs["disconnected_callback"]
+            callback(SimpleNamespace(is_connected=False))
+            self.receiver.async_advertisement()
+            await asyncio.sleep(0)
+            self.assertFalse(task.done())
+            callback(self.client)
+            self.assertFalse(self.receiver.connected)
+            self.assertFalse(states[-1])
+            with self.assertRaisesRegex(
+                self.bleak_error, "Bluetooth connection lost",
+            ):
+                await asyncio.wait_for(task, 0.2)
+            self.assertFalse(self.receiver.connected)
+            self.client.stop_notify.assert_not_awaited()
+            self.assertEqual(self.receiver._startup.stage, "failed")
+            self.assertEqual(self.receiver._startup.error,
+                             "BlueFire Bluetooth connection lost")
+            history = self.receiver.connection_diagnostics()[
+                "connection_history"
+            ][0]
+            self.assertEqual(history["reason"],
+                             "BlueFire Bluetooth connection lost")
+            self.assertEqual(history["context"]["last_write"]["status"],
+                             "pending")
+            writes = [
+                operation for operation in self.receiver._gatt_operations
+                if operation["operation"] == "write"
+            ]
+            self.assertEqual(writes[-1]["status"], "cancelled")
+            received = self.client.start_notify.await_args.args[1]
+            before = dict(self.receiver.health.counters)
+            received(None, self.packet(b"\xff"))
+            self.assertEqual(self.receiver.health.counters, before)
+            self.assertEqual(self.receiver._queue.qsize(), 0)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_link_loss_interrupts_pending_mqtt_publication(self):
+        self.configure_startup_session()
+        publishing = asyncio.Event()
+
+        async def publish(_report):
+            publishing.set()
+            await asyncio.Future()
+
+        self.bridge.async_process_j1587.side_effect = publish
+        task = asyncio.create_task(self.receiver._async_receive_session())
+        try:
+            await asyncio.wait_for(publishing.wait(), 1)
+            disconnected = self.connect.await_args.kwargs[
+                "disconnected_callback"
+            ]
+            disconnected(self.client)
+            with self.assertRaisesRegex(
+                self.bleak_error, "Bluetooth connection lost",
+            ):
+                await asyncio.wait_for(task, 0.2)
+            self.assertEqual(self.receiver._publishing["publish_status"],
+                             "failed")
+            self.assertFalse(self.receiver.connected)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def test_progressing_startup_has_a_total_deadline(self):
+        self.configure_startup_session()
+        write = self.client.write_gatt_char.side_effect
+
+        async def slow_write(*args, **kwargs):
+            await write(*args, **kwargs)
+            self.receiver._notification_received(None, self.packet(b"\xff"))
+            await asyncio.sleep(0.005)
+
+        self.client.write_gatt_char.side_effect = slow_write
+        with (
+            patch.object(self.api, "STARTUP_TIMEOUT", 0.05),
+            self.assertRaisesRegex(
+                self.home_assistant_error, "exceeded total deadline",
+            ),
+        ):
+            await asyncio.wait_for(
+                self.receiver._async_receive_session(), 0.5,
+            )
+        self.assertGreater(self.client.write_gatt_char.await_count, 1)
+        self.assertEqual(self.receiver._startup.stage, "failed")
+        self.client.disconnect.assert_awaited_once()
+
     async def test_malformed_frame_increments_framing_error_once(self):
         characteristic = SimpleNamespace(
             uuid=self.api.EZ_RECEIVE, properties=["notify"]
@@ -1372,10 +2170,10 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         )
         cleanup_snapshots = []
 
-        async def stop_notify(_characteristic):
+        async def disconnect():
             cleanup_snapshots.append(self.receiver.connection_diagnostics())
 
-        self.client.stop_notify.side_effect = stop_notify
+        self.client.disconnect.side_effect = disconnect
 
         async def stop_after_failure(_delay):
             self.receiver.stop()
@@ -1527,8 +2325,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         received = asyncio.Event()
 
         async def publish(_report):
-            if self.bridge.async_process_j1587.await_count == 2:
-                received.set()
+            received.set()
 
         self.bridge.async_process_j1587.side_effect = publish
         task = asyncio.create_task(self.receiver.async_run())
@@ -1813,7 +2610,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.startup_bodies.count(
                 b"\x9b\x00" + pid.to_bytes(2, "big")
                 + b"\x01\x01\x00\x00\x00"
-            ), 2)
+            ), 0)
         self.assertEqual(self.client.disconnect.await_count, 2)
         self.assertEqual(self.receiver._decoder.pending_bytes, 0)
 
@@ -1893,6 +2690,9 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_identification_replies_reach_mqtt_and_diagnostics(
         self,
     ):
+        timer = patch.object(self.api, "OPTIONAL_WORK_DELAY", 0)
+        timer.start()
+        self.addCleanup(timer.stop)
         for extended in (False, True):
             with self.subTest(extended=extended):
                 self.configure_startup_session(
@@ -1940,6 +2740,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
 
                 self.client.write_gatt_char.side_effect = identify
                 self.receiver.bridge = MqttBridge("coach", publish)
+                self.receiver._identification_completed = False
                 task = asyncio.create_task(
                     self.receiver._async_receive_session()
                 )
@@ -2133,42 +2934,36 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             self.receiver.stop()
             await asyncio.wait_for(task, 1)
 
-    async def test_periodic_probes_keep_telemetry_flowing_without_reauth(self):
+    async def test_live_traffic_keeps_streaming_without_probes_or_reauth(self):
         self.configure_startup_session()
-        probed = asyncio.Event()
-        write = self.client.write_gatt_char.side_effect
-
-        async def probe(*args, **kwargs):
-            if args[1][2:-1] == b"\x07" and self.receiver._startup.ready:
-                self.receiver._notification_received(
-                    None, self.packet(bytes.fromhex("9a 80 be 02 a0 0f"))
-                )
-            await write(*args, **kwargs)
-            if args[1][2:-1] == b"\x07" and self.receiver._startup.ready:
-                if self.startup_bodies.count(b"\x07") >= 4:
-                    probed.set()
-
-        self.client.write_gatt_char.side_effect = probe
+        receiving = asyncio.Event()
         self.bridge.async_process_j1587.side_effect = None
         with patch(
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
         ):
             task = asyncio.create_task(self.receiver.async_run())
             try:
-                await asyncio.wait_for(probed.wait(), 2)
-                async with asyncio.timeout(1):
-                    while (
-                        self.bridge.async_process_j1587.await_count < 4
-                        or self.receiver._startup.keepalive_responses < 3
-                    ):
-                        await asyncio.sleep(0)
+                self.bridge.async_process_j1587.side_effect = (
+                    lambda _: receiving.set()
+                )
+                await asyncio.wait_for(receiving.wait(), 1)
+                for _ in range(10):
+                    receiving.clear()
+                    self.receiver._notification_received(
+                        None, self.packet(bytes.fromhex("9a 80 be 02 a0 0f")),
+                    )
+                    await asyncio.wait_for(receiving.wait(), 1)
+                    await asyncio.sleep(0.01)
                 self.assertTrue(self.receiver._startup.ready)
+                self.assertGreaterEqual(
+                    self.bridge.async_process_j1587.await_count, 10,
+                )
                 self.assertEqual(self.startup_bodies.count(b"\x00"), 1)
                 self.assertEqual(self.startup_bodies.count(b"\x82\x00"), 1)
                 self.assertEqual(self.startup_bodies.count(b"\x99\x01"), 1)
-                self.assertGreaterEqual(
-                    self.receiver._startup.keepalive_responses, 3
-                )
+                self.assertEqual(self.receiver._startup.keepalive_requests, 0)
+                self.assertEqual(self.connect.await_count, 1)
+                self.client.disconnect.assert_not_awaited()
             finally:
                 self.receiver.stop()
                 await asyncio.wait_for(task, 1)
@@ -2225,6 +3020,9 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
         ), patch(
             "custom_components.bluefire.startup.STEP_TIMEOUT", 0.2
+        ), patch.object(
+            self.receiver, "_receive_is_recent",
+            side_effect=cycle((False, True)),
         ):
             task = asyncio.create_task(self.receiver.async_run())
             try:
@@ -2259,9 +3057,14 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             await write(*args, **kwargs)
 
         self.client.write_gatt_char.side_effect = fail_probe
-        self.receiver.health.add_listener(self.receiver.stop)
+        self.receiver.health.add_listener(
+            lambda: self.receiver.stop()
+            if self.receiver.health.counters["connection_errors"] else None
+        )
         with patch(
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
+        ), patch.object(
+            self.receiver, "_receive_is_recent", return_value=False,
         ):
             await asyncio.wait_for(self.receiver.async_run(), 2)
         self.assertEqual(self.receiver.health.counters["connection_errors"], 1)
@@ -2298,6 +3101,8 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
         ), patch(
             "custom_components.bluefire.startup.STEP_TIMEOUT", 0.05
+        ), patch.object(
+            self.receiver, "_receive_is_recent", return_value=False,
         ):
             task = asyncio.create_task(self.receiver.async_run())
             try:
@@ -2332,6 +3137,8 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.client.write_gatt_char.side_effect = ignore_probe
         with patch(
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0.01
+        ), patch.object(
+            self.receiver, "_receive_is_recent", return_value=False,
         ):
             task = asyncio.create_task(self.receiver.async_run())
             try:
@@ -2450,7 +3257,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(record["context"]["client_connected"])
             self.assertEqual(
                 [item["operation"] for item in record["cleanup_operations"]],
-                ["stop_notify", "stop_notify", "disconnect"],
+                ["disconnect"],
             )
             self.assertTrue(all(
                 item["status"] == "completed"

@@ -60,6 +60,8 @@ class ServiceSetupTests(unittest.IsolatedAsyncioTestCase):
             async_pause=AsyncMock(), async_resume=Mock(),
             async_read=AsyncMock(return_value={"pid": 96, "reports": []}),
             startup_diagnostics=Mock(return_value={"stage": "disabled"}),
+            discovery_snapshot=Mock(return_value={"controllers": []}),
+            async_discover=AsyncMock(return_value={"status": "partial"}),
         )
         self.runtime.receiver = self.receiver
         self.runtime.bridge = SimpleNamespace(
@@ -128,6 +130,38 @@ class ServiceSetupTests(unittest.IsolatedAsyncioTestCase):
         await async_setup(self.hass, {})
         self.inspect = self.services["inspect_adapter"]
         self.capture = self.services["capture_notifications"]
+
+    async def test_passive_inventory_never_interrupts_disabled_or_busy_radio(
+        self,
+    ):
+        self.runtime.bluetooth_enabled = False
+        self.runtime.inspecting = True
+        report = await self.services["discover_adapter"](SimpleNamespace(
+            data={"entry_id": "entry"},
+        ))
+        self.assertEqual(report["status"], "cached_inventory")
+        self.assertEqual(report["controllers"], [])
+        self.receiver.async_pause.assert_not_awaited()
+        self.receiver.async_resume.assert_not_called()
+        self.receiver.async_discover.assert_not_awaited()
+
+    async def test_active_discovery_does_not_lock_out_bluetooth_switch(self):
+        async def scan(**kwargs):
+            self.assertFalse(self.runtime.inspecting)
+            return {"status": "interrupted"}
+
+        self.receiver.async_discover.side_effect = scan
+        result = await self.services["discover_adapter"](SimpleNamespace(
+            data={"entry_id": "entry", "active": True, "duration": 12},
+        ))
+        self.assertEqual(result["status"], "interrupted")
+        self.receiver.async_discover.assert_awaited_once_with(duration=12)
+        self.receiver.async_pause.assert_not_awaited()
+        self.runtime.bluetooth_enabled = False
+        with self.assertRaisesRegex(BoundaryError, "Enable Bluetooth"):
+            await self.services["discover_adapter"](SimpleNamespace(
+                data={"entry_id": "entry", "active": True},
+            ))
 
     async def test_vehicle_read_actions_delegate_and_release_busy_flag(self):
         for service, pid in (
@@ -567,6 +601,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
                 receiver.services = []
                 receiver.async_pause = AsyncMock()
                 receiver.async_resume = Mock()
+                receiver.async_advertisement = Mock()
                 receiver.startup_diagnostics = Mock(return_value={
                     "stage": "disabled",
                 })
@@ -728,7 +763,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
             self.hass, "vehicle/coach/j1939/availability", "offline",
             qos=1, retain=True,
         )
-        self.assertEqual(self.entry.async_on_unload.call_count, 7)
+        self.assertEqual(self.entry.async_on_unload.call_count, 8)
         self.assertEqual(len(self.receiver_instances), 1)
         self.assertEqual(
             self.receiver_instances[0].kwargs["j1587_extended"], None
@@ -978,7 +1013,7 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         ]
         await async_setup_entry(self.hass, self.entry)
         self.mqtt.async_subscribe.assert_not_awaited()
-        self.assertEqual(self.entry.async_on_unload.call_count, 6)
+        self.assertEqual(self.entry.async_on_unload.call_count, 7)
 
     async def test_mqtt_reconnect_preserves_native_identification(self):
         from custom_components.bluefire.protocol import J1587Report
@@ -1186,6 +1221,15 @@ class BoundaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mode, "passive")
         callback(SimpleNamespace(rssi=-60, source="proxy"), "change")
         self.assertEqual((health.rssi, health.source), (-60, "proxy"))
+        receiver = self.receiver_instances[0]
+        receiver.async_advertisement.assert_not_called()
+        connectable, matcher, mode = self.advertisement_callbacks[1]
+        self.assertEqual(matcher, {
+            "address": "AA:BB:CC:DD:EE:FF", "connectable": True,
+        })
+        self.assertEqual(mode, "passive")
+        connectable(SimpleNamespace(), "change")
+        receiver.async_advertisement.assert_called_once_with()
         self.unavailable_callbacks[0](SimpleNamespace())
         self.assertFalse(health.present)
         self.assertIsNone(health.rssi)

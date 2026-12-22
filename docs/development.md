@@ -42,6 +42,12 @@ schemas with mocked flow-manager helpers. Development dependencies are pinned
 separately and add no integration runtime packages. Running the integration
 requires HA's supported Python version, not merely the local test minimum.
 
+Receiver fault tests synchronize on bounded ingestion/publication progress, not
+on short sleeps as proof of completion. MQTT-backlog tests keep the broker
+blocked while waiting for BLE ingestion, then verify bounded backlog and delivery
+of the latest value after release. These test worker isolation, not a platform
+throughput guarantee; BLE queue-overflow behavior has a separate test.
+
 ## Export and look up codes
 
 The shared dictionary drives the bridge, analyzer, and generated
