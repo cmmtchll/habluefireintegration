@@ -44,6 +44,14 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             + int(rpm * 4).to_bytes(2, "little")
         ))
 
+    async def send_j1587_and_wait(self, body):
+        received = self.receiver.health.counters["j1587_reports"]
+        self.receiver._notification_received(None, self.packet(body))
+        # Pace BLE ingestion, not MQTT: the broker may still be blocked.
+        async with asyncio.timeout(1):
+            while self.receiver.health.counters["j1587_reports"] <= received:
+                await asyncio.sleep(0)
+
     async def test_failed_filter_repairs_keep_publishing_without_reauth(self):
         self.configure_startup_session()
         self.attach_incidents()
@@ -100,6 +108,7 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
     async def test_stalled_optional_identity_does_not_stop_fresh_data(self):
         self.configure_startup_session()
         writing = asyncio.Event()
+        published = asyncio.Event()
         write = self.client.write_gatt_char.side_effect
 
         async def stall_identity(characteristic, packet, *, response):
@@ -115,10 +124,14 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
             patch.object(self.api, "BLE_OPERATION_TIMEOUT", 0.02),
             patch.object(self.api, "RECONNECT_MIN", 0.01),
         ):
-            task = await self.run_ready_receiver()
+            task = await self.run_ready_receiver(
+                publish=lambda _: published.set(),
+            )
             await asyncio.wait_for(writing.wait(), 1)
             for rpm in range(1100, 1300, 10):
+                published.clear()
                 self.send_rpm(rpm)
+                await asyncio.wait_for(published.wait(), 1)
                 await asyncio.sleep(0.003)
             self.assertGreater(
                 self.bridge.async_process_j1587.await_count, 10,
@@ -210,13 +223,16 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(release.set)
         await asyncio.wait_for(publishing.wait(), 1)
         for index in range(500):
-            self.send_rpm(1000 + index)
-            await asyncio.sleep(0.005)
+            await self.send_j1587_and_wait(
+                bytes((154, 128, 190, 2))
+                + ((1000 + index) * 4).to_bytes(2, "little"),
+            )
         async with asyncio.timeout(1):
             while self.receiver.health.counters["j1587_reports"] < 501:
                 await asyncio.sleep(0)
         self.assertFalse(self.receiver._overflow.is_set())
         self.assertEqual(len(self.receiver._publications), 1)
+        self.assertEqual(messages, {})
         self.assertTrue(self.receiver._startup.ready)
         self.client.disconnect.assert_not_awaited()
         release.set()
@@ -452,14 +468,14 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 bytes((154, mid, 190, 2, 160, 15)),
                 bytes((154, mid, 96, 1, 100)),
             ):
-                self.receiver._notification_received(None, self.packet(body))
-                await asyncio.sleep(0.005)
+                await self.send_j1587_and_wait(body)
         async with asyncio.timeout(1):
             while self.receiver.health.counters["j1587_reports"] < 257:
                 await asyncio.sleep(0)
         self.assertLessEqual(len(self.receiver._publications), 128)
         self.assertGreater(self.receiver._publication_drops, 0)
         self.assertFalse(self.receiver._overflow.is_set())
+        self.bridge.async_process_j1587.assert_awaited_once()
         release.set()
         self.send_rpm(3000)
         await asyncio.wait_for(delivered.wait(), 1)
@@ -2932,9 +2948,11 @@ class ReceiverTests(unittest.IsolatedAsyncioTestCase):
                 )
                 await asyncio.wait_for(receiving.wait(), 1)
                 for _ in range(10):
+                    receiving.clear()
                     self.receiver._notification_received(
                         None, self.packet(bytes.fromhex("9a 80 be 02 a0 0f")),
                     )
+                    await asyncio.wait_for(receiving.wait(), 1)
                     await asyncio.sleep(0.01)
                 self.assertTrue(self.receiver._startup.ready)
                 self.assertGreaterEqual(
