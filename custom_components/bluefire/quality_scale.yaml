@@ -4,7 +4,7 @@ rules:
     comment: Inspection, notification capture, Bluetooth reconnect, MQTT cleanup, the bounded allowlisted J1587 parameter action and dedicated measurement/identification read actions are registered in custom_components/bluefire/__init__.py and described in custom_components/bluefire/services.yaml. Fixed actions are also exposed by custom_components/bluefire/button.py. Read actions support an optional controller MID and reject control/clearing PIDs.
   appropriate-polling:
     status: done
-    comment: After opt-in startup, custom_components/bluefire/startup.py requests identification PIDs 234, 237 and 243 once per connection and sends bounded liveness queries every 10 seconds while custom_components/bluefire/receiver.py sequentially polls PIDs 96, 194, 245, 247 and 250 each minute with independent backoff capped at 15 minutes, busy-read exclusion and no catch-up bursts. BLE writes are serialized and both tasks stop with the session. Polled fuel/fault sensors expire at 180 seconds; other live measurements retain 60-second expiry. Identification and cumulative counters are retained last-known values with observation timestamps and no live availability gate. Identification is persisted locally and restored without claiming live data. MQTT last-data timestamp updates are bounded to 15 seconds and flushed on disconnect/expiry. Native diagnostic sensors read in-memory counters every 15 seconds.
+    comment: After opt-in startup, custom_components/bluefire/startup.py requests identification PIDs 234, 237 and 243 once per connection and checks liveness every 10 seconds, suppressing optional probe writes while valid traffic is recent. custom_components/bluefire/receiver.py sequentially polls PIDs 96, 194, 245, 247 and 250 each minute with independent backoff capped at 15 minutes, busy-read exclusion and no catch-up bursts. BLE writes are serialized and both tasks stop with the session. Polled fuel/fault sensors expire at 180 seconds; other live measurements retain 60-second expiry. Identification and cumulative counters are retained last-known values with observation timestamps and no live availability gate. Identification is persisted locally and restored without claiming live data. MQTT last-data timestamp updates are bounded to 15 seconds and flushed on disconnect/expiry. Native diagnostic sensors read in-memory counters every 15 seconds; BLE connection changes notify listeners immediately.
   brands:
     status: done
     comment: The integration provides a local HACS brand icon at custom_components/bluefire/brand/icon.png.
@@ -79,7 +79,7 @@ rules:
     comment: An active owner is declared in custom_components/bluefire/manifest.json.
   log-when-unavailable:
     status: done
-    comment: Receiver connection failures are logged with bounded exponential reconnect backoff, and successful subscriptions log recovery in custom_components/bluefire/receiver.py.
+    comment: Receiver connection failures are logged with two-second active-recovery retries and bounded exponential backoff to 60-second periodic checks during long absences. Connectable advertisements wake backed-off retries without interrupting active sessions. Successful subscriptions log recovery in custom_components/bluefire/receiver.py.
   parallel-updates:
     status: done
     comment: The sensor platform sets PARALLEL_UPDATES to 0 for in-memory diagnostic updates in custom_components/bluefire/sensor.py.

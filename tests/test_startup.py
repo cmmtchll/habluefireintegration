@@ -2,7 +2,7 @@
 
 import asyncio
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from custom_components.bluefire.j1587 import (
     ENTITIES, IDENTIFICATION_PARAMETERS,
@@ -139,6 +139,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             "expected_command": None, "j1708_available": True,
             "subscriptions_sent": len(ENTITIES), "discarded_reports": 0,
             "identification_requests_sent": 3,
+            "subscription_rejections": 0,
             "error": None,
             "keepalive": {
                 "interval_s": 10, "requests": 0, "responses": 0,
@@ -423,7 +424,9 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_probes_tolerate_traffic_and_reset_after_reply(self):
         startup = self.make_startup()
         await startup.run()
-        startup._is_receiving = lambda: True
+        startup._is_receiving = Mock(
+            side_effect=[False, True] * 4 + [False],
+        )
         request = AsyncMock(side_effect=[
             TimeoutError, TimeoutError, TimeoutError, TimeoutError, b"\x01",
         ])
@@ -446,7 +449,7 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         startup = self.make_startup()
         await startup.run()
         startup._write = AsyncMock(side_effect=TimeoutError)
-        startup._is_receiving = lambda: True
+        startup._is_receiving = lambda: False
         with patch(
             "custom_components.bluefire.startup.KEEPALIVE_INTERVAL", 0
         ):
@@ -455,6 +458,21 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(startup.keepalive_requests, 1)
         self.assertEqual(startup.keepalive_timeouts, 0)
         self.assertIsNone(startup._response)
+
+    async def test_live_traffic_does_not_send_optional_probe_writes(self):
+        startup = self.make_startup()
+        await startup.run()
+        startup._is_receiving = lambda: True
+        self.sent.clear()
+        sleep = AsyncMock(side_effect=[None] * 100 + [asyncio.CancelledError])
+        with patch(
+            "custom_components.bluefire.startup.asyncio.sleep", new=sleep,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await startup.keepalive()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(startup.keepalive_requests, 0)
+        self.assertTrue(startup.ready)
 
     async def test_cancellation_during_keepalive_clears_pending_response(self):
         startup = self.make_startup()

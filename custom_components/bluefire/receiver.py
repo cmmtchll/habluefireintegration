@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from datetime import datetime, timezone
 import logging
+import json
 import sys
 from time import monotonic
 
@@ -24,6 +25,7 @@ from .capture import analyze_notifications, serialize_notifications
 from .const import (
     J1708_POLL_INTERVAL, J1708_POLL_MAX_BACKOFF, J1708_POLL_PIDS,
     MAX_CAPTURE_NOTIFICATIONS,
+    MQTT_PUBLISH_TIMEOUT,
 )
 from .j1587 import READABLE_PIDS, decode_report
 from .protocol import (
@@ -51,11 +53,17 @@ EZ_RECEIVE = "65333333-a115-11e2-9e9a-0800200ca102"
 EZ_CHARACTERISTICS = {EZ_CLIENT_WRITE, EZ_RECEIVE}
 RECONNECT_MIN = 2
 RECONNECT_MAX = 60
+FAST_RECONNECT_WINDOW = 120
 CONNECTION_TIMEOUT = 30
+STARTUP_TIMEOUT = 30
 BLE_OPERATION_TIMEOUT = 10
 BLE_CLEANUP_TIMEOUT = 5
+MQTT_DISCONNECT_TIMEOUT = 1
 SESSION_CLOSE_TIMEOUT = 20
 READ_WINDOW_SECONDS = 5
+OPTIONAL_WORK_DELAY = 5
+OPTIONAL_RETRY_MAX = 60
+DISCOVERY_READINGS_BYTES = 256 * 1024
 CONNECTION_HISTORY = 10
 RECENT_NOTIFICATIONS = 10
 NOTIFICATION_BYTES = 512
@@ -131,6 +139,19 @@ class BlueFireReceiver:
         self._pause_event = asyncio.Event()
         self._resume_event = asyncio.Event()
         self._resume_event.set()
+        self._retry_advertisement = asyncio.Event()
+        self._maintenance_wake = asyncio.Event()
+        self._pending_restores: dict[int, dict] = {}
+        self._identification_completed = False
+        self._discovery_active = False
+        self._discovery_interrupted = False
+        self._background_read: asyncio.Task | None = None
+        self._observed_parameters: dict[tuple[int, int], dict] = {}
+        self._publications = OrderedDict()
+        self._publication_ready = asyncio.Event()
+        self._publisher_task: asyncio.Task | None = None
+        self._publishing = None
+        self._publication_drops = 0
         self._session_closed = asyncio.Event()
         self._session_closed.set()
         self._paused = False
@@ -149,6 +170,9 @@ class BlueFireReceiver:
             Callable[[object, bytes | bytearray], None] | None
         ) = None
         self._reconnect_delay = 0
+        self._retry_started = 0
+        self._fast_reconnect_until = 0
+        self._recovery_started: float | None = None
         self._connection_events: deque[dict] = deque(maxlen=20)
         self._last_notification: str | None = None
         self._connection_history: deque[dict] = deque(
@@ -168,8 +192,16 @@ class BlueFireReceiver:
         self._connection_path: dict | None = None
         self.services: list[dict] = []
 
-    async def async_read(self, pid: int, *, mid: int = 0) -> dict:
+    async def async_read(
+        self, pid: int, *, mid: int = 0, _background=False,
+    ) -> dict:
         """Collect fresh reports during a bounded, explicit J1708 request."""
+        if not _background and self._discovery_active:
+            self._discovery_interrupted = True
+        if not _background and self._background_read is not None:
+            background = self._background_read
+            background.cancel()
+            await asyncio.gather(background, return_exceptions=True)
         startup = self._startup
         if (
             not self.j1708_startup or startup is None or not startup.ready
@@ -196,6 +228,16 @@ class BlueFireReceiver:
         self._read_pid = pid
         self._read_mid = mid
         self._read_reports = {}
+        ended = self._session_ended
+        read_task = asyncio.current_task()
+
+        async def interrupt_read():
+            await ended.wait()
+            read_task.cancel()
+
+        disconnected = (
+            asyncio.create_task(interrupt_read()) if self._connected else None
+        )
         try:
             if mid:
                 await startup.async_read(pid, mid=mid)
@@ -210,6 +252,12 @@ class BlueFireReceiver:
                         f"No J1708 PID {pid} report received "
                         f"during read window (requested MID {mid})"
                     ) from None
+            if self._startup is not startup or (
+                disconnected is not None and ended.is_set()
+            ):
+                raise HomeAssistantError(
+                    "BlueFire disconnected during J1708 read"
+                )
             return {
                 "pid": pid,
                 "reports": [
@@ -217,18 +265,39 @@ class BlueFireReceiver:
                     for mid, report in sorted(self._read_reports.items())
                 ],
             }
+        except asyncio.CancelledError:
+            if disconnected is not None and ended.is_set():
+                raise HomeAssistantError(
+                    "BlueFire disconnected during J1708 read"
+                ) from None
+            raise
         except (StartupError, BleakError, OSError, TimeoutError) as err:
             raise HomeAssistantError(f"J1708 read failed: {err}") from err
         finally:
+            if disconnected is not None:
+                disconnected.cancel()
+                await asyncio.gather(disconnected, return_exceptions=True)
             waiter.cancel()
             if waiter.done() and not waiter.cancelled():
                 waiter.exception()
             try:
-                if startup.ready and not self._closed and not self._paused:
-                    await startup.async_read(pid, restore=True)
+                if (
+                    startup.ready and self._startup is startup
+                    and not self._closed and not self._paused
+                    and not (disconnected is not None and ended.is_set())
+                ):
+                    if _background and isinstance(
+                        sys.exception(), asyncio.CancelledError,
+                    ):
+                        self._defer_restore(pid, "Background read interrupted")
+                    else:
+                        await startup.async_read(pid, restore=True)
             except (StartupError, BleakError, OSError, TimeoutError) as err:
                 self._health_error("connection_errors", str(err))
-                self._reconnect_event.set()
+                if self._receive_is_recent():
+                    self._defer_restore(pid, str(err))
+                else:
+                    self._reconnect_event.set()
                 raise HomeAssistantError(
                     f"Unable to restore passive J1708 monitoring: {err}"
                 ) from err
@@ -237,6 +306,166 @@ class BlueFireReceiver:
                 self._read_pid = None
                 self._read_mid = 0
                 self._read_reports = {}
+
+    def _defer_restore(self, pid, reason):
+        self._pending_restores[pid] = {
+            "pid": pid, "error": reason[:512], "attempts": 0,
+        }
+        self._maintenance_wake.set()
+        self._record_incident("subscription_restore_deferred")
+
+    def discovery_snapshot(self):
+        from .discovery import inventory
+
+        return inventory(self)
+
+    async def async_discover(self, *, duration=30):
+        """Yield a partial scan on recovery; never acquire another link."""
+        if self._discovery_active:
+            raise HomeAssistantError("A BlueFire discovery is already running")
+        if not self._connected or self._startup is None or (
+            not self._startup.ready or self._paused or self._closed
+        ):
+            raise HomeAssistantError("Wait for a ready BLE connection")
+        startup = self._startup
+        ended = self._session_ended
+        planned = list(dict.fromkeys((234, 237, 243, *READABLE_PIDS)))
+        report = {
+            "mode": "active", "status": "complete",
+            "started_at": datetime.now(timezone.utc).isoformat(),
+            "attempted_pids": [], "pending_pids": planned.copy(),
+            "errors": [], "readings": [],
+            "readings_truncated": [],
+            "readings_byte_limit": DISCOVERY_READINGS_BYTES,
+        }
+        readings_bytes = 0
+        self._discovery_active = True
+        self._discovery_interrupted = False
+        try:
+            try:
+                async with asyncio.timeout(duration):
+                    for pid in planned:
+                        if (
+                            ended.is_set() or self._startup is not startup
+                            or not startup.ready or not self._connected
+                            or self._paused or self._closed
+                            or self._discovery_interrupted
+                        ):
+                            report["status"] = "interrupted"
+                            break
+                        if (
+                            self._read_waiter is not None
+                            or self._pending_restores
+                        ):
+                            report["status"] = "busy"
+                            break
+                        report["attempted_pids"].append(pid)
+                        report["pending_pids"].remove(pid)
+                        read = asyncio.create_task(self.async_read(
+                            pid, _background=True,
+                        ))
+                        self._background_read = read
+                        try:
+                            result = await read
+                        except asyncio.CancelledError:
+                            if asyncio.current_task().cancelling():
+                                raise
+                            report["status"] = "interrupted"
+                            break
+                        except HomeAssistantError as err:
+                            report["errors"].append({
+                                "pid": pid, "error": str(err)[:512],
+                                "support": "unknown",
+                            })
+                            report["status"] = "partial"
+                        else:
+                            size = len(json.dumps(
+                                result, ensure_ascii=True,
+                            ).encode("utf-8"))
+                            if (
+                                readings_bytes + size
+                                > DISCOVERY_READINGS_BYTES
+                            ):
+                                report["readings_truncated"].append(pid)
+                                report["status"] = "partial"
+                            else:
+                                report["readings"].append(result)
+                                readings_bytes += size
+                        finally:
+                            self._background_read = None
+                        if self._reconnect_event.is_set():
+                            report["status"] = "interrupted"
+                            break
+            except TimeoutError:
+                report["status"] = "budget_exhausted"
+            except asyncio.CancelledError:
+                report["status"] = "cancelled"
+                raise
+        finally:
+            self._discovery_active = False
+            self._maintenance_wake.set()
+            report["completed_at"] = datetime.now(timezone.utc).isoformat()
+            if self.incidents is not None:
+                self.incidents.discovery_completed(report)
+        return {**report, **self.discovery_snapshot()}
+
+    async def _async_maintenance(self, startup):
+        """Repair individual filters before deferred identity reads."""
+        identify_at = monotonic() + OPTIONAL_WORK_DELAY
+        delay = RECONNECT_MIN
+        while startup.ready:
+            self._maintenance_wake.clear()
+            failed = False
+            if self._read_waiter is None:
+                for pid in list(self._pending_restores):
+                    item = self._pending_restores[pid]
+                    item["attempts"] += 1
+                    try:
+                        await startup.async_read(pid, restore=True)
+                    except (
+                        StartupError, BleakError, OSError, TimeoutError,
+                    ) as err:
+                        failed = True
+                        detail = str(err) or type(err).__name__
+                        item["error"] = detail[:512]
+                        self._health_error("connection_errors", detail)
+                        self._record_incident("subscription_restore_failed")
+                        _LOGGER.warning(
+                            "BlueFire PID %d restore deferred; retaining "
+                            "receive session: %s", pid, detail,
+                        )
+                    else:
+                        if self._pending_restores.get(pid) is item:
+                            del self._pending_restores[pid]
+                if (
+                    not self._pending_restores
+                    and not self._identification_completed
+                    and not self._discovery_active
+                    and monotonic() >= identify_at
+                ):
+                    try:
+                        await startup.async_identify()
+                    except (
+                        StartupError, BleakError, OSError, TimeoutError,
+                    ) as err:
+                        failed = True
+                        detail = str(err) or type(err).__name__
+                        self._health_error("connection_errors", detail)
+                        self._record_incident("identification_failed")
+                        _LOGGER.warning(
+                            "BlueFire optional identity read deferred; "
+                            "retaining receive session: %s", detail,
+                        )
+                    else:
+                        self._identification_completed = True
+            delay = min(delay * 2, OPTIONAL_RETRY_MAX) if failed else (
+                RECONNECT_MIN
+            )
+            try:
+                async with asyncio.timeout(delay):
+                    await self._maintenance_wake.wait()
+            except TimeoutError:
+                pass
 
     def connection_diagnostics(self) -> dict:
         """Expose bounded event and per-attempt disconnect histories."""
@@ -250,6 +479,17 @@ class BlueFireReceiver:
             "connection_path": deepcopy(self._connection_path),
             "gatt_operations": deepcopy(list(self._gatt_operations)),
             "retry_delay_s": self._reconnect_delay,
+            "startup_timeout_s": STARTUP_TIMEOUT,
+            "fast_reconnect_remaining_s": round(max(
+                0, self._fast_reconnect_until - monotonic(),
+            ), 3),
+            "pending_subscription_restores": deepcopy(
+                list(self._pending_restores.values())
+            ),
+            "discovery_active": self._discovery_active,
+            "mqtt_pending_reports": len(self._publications),
+            "mqtt_dropped_reports": self._publication_drops,
+            "mqtt_publishing": deepcopy(self._publishing),
             "last_notification": self._last_notification,
             "receive_stream": self._receive_stream_diagnostics(),
             "events": deepcopy(list(self._connection_events)),
@@ -296,6 +536,8 @@ class BlueFireReceiver:
                 "started_at": now,
                 "connected_at": None,
                 "ready_at": None,
+                "first_data_at": None,
+                "first_published_at": None,
                 "ended_at": None,
                 "end_event": None,
                 "reason": None,
@@ -309,11 +551,25 @@ class BlueFireReceiver:
         elif self._connection_record is not None:
             if event == "connected":
                 self._connection_record["connected_at"] = now
+                self._fast_reconnect_until = (
+                    monotonic() + FAST_RECONNECT_WINDOW
+                )
             elif event == "startup_ready":
                 self._connection_record["ready_at"] = now
+                self._connection_record["startup"] = self.startup_diagnostics()
+            elif event in ("first_data", "first_published"):
+                key = f"{event}_at"
+                if self._connection_record.get(key) is None:
+                    self._connection_record[key] = now
             elif event in ("disconnected", "paused"):
                 self._remember_disconnect(event, reason)
                 self._connection_record["reason"] = reason
+        if self.incidents is not None and self._connection_record is not None:
+            if event in (
+                "connecting", "connected", "startup_ready", "disconnected",
+                "paused", "first_data", "first_published",
+            ):
+                self.incidents.session_update(self._connection_record)
 
     def _remember_disconnect(self, event: str, reason: str | None) -> None:
         """Freeze session evidence before cleanup clears pending state."""
@@ -353,6 +609,11 @@ class BlueFireReceiver:
                 "queue_depth": self._queue.qsize(),
                 "queue_capacity": self._queue.maxsize,
                 "queue_overflow": self._overflow.is_set(),
+                "pending_subscription_restores": deepcopy(
+                    list(self._pending_restores.values())
+                ),
+                "mqtt_pending_reports": len(self._publications),
+                "mqtt_publishing": deepcopy(self._publishing),
                 "pending_bytes": self._decoder.pending_bytes,
                 "control_pending_bytes": self._control_decoder.pending_bytes,
                 "receive_stream": self._receive_stream_diagnostics(),
@@ -371,6 +632,8 @@ class BlueFireReceiver:
                 ),
             },
         })
+        if self.incidents is not None:
+            self.incidents.session_update(record)
         if event == "disconnected" and not self._closed and not self._paused:
             self._record_incident("connection_failure")
 
@@ -390,6 +653,7 @@ class BlueFireReceiver:
                     key: self._connection_record[key]
                     for key in (
                         "started_at", "connected_at", "ready_at", "ended_at",
+                        "first_data_at", "first_published_at",
                     )
                 } if self._connection_record is not None else None
             ),
@@ -413,6 +677,11 @@ class BlueFireReceiver:
             "gatt_operations": deepcopy(list(self._gatt_operations)),
             "receive_stream": self._receive_stream_diagnostics(),
             "processing": deepcopy(self._processing),
+            "mqtt_publishing": deepcopy(self._publishing),
+            "mqtt_pending_reports": len(self._publications),
+            "pending_subscription_restores": deepcopy(
+                list(self._pending_restores.values())
+            ),
             "processing_history": deepcopy(list(self._processing_history)),
             "queue_depth": self._queue.qsize(),
             "queue_overflow": self._overflow.is_set(),
@@ -578,7 +847,10 @@ class BlueFireReceiver:
                     or self._reconnect_event.is_set()
                 ):
                     return
-                if self._read_waiter is not None or now < retry_at[pid]:
+                if (
+                    self._read_waiter is not None or self._discovery_active
+                    or pid in self._pending_restores or now < retry_at[pid]
+                ):
                     continue
                 try:
                     await self.async_read(pid)
@@ -607,8 +879,10 @@ class BlueFireReceiver:
                 await self._resume_event.wait()
                 if self._closed:
                     break
+                delay = RECONNECT_MIN
             self._session_closed.clear()
             self._session_healthy = False
+            self._recovery_started = None
             self._reconnect_delay = 0
             self._connection_event("connecting")
             session_task = asyncio.create_task(
@@ -680,21 +954,62 @@ class BlueFireReceiver:
                 self._control_decoder.reset()
                 if not paused_session:
                     try:
-                        await self.bridge.async_disconnected()
+                        async with asyncio.timeout(MQTT_DISCONNECT_TIMEOUT):
+                            await self.bridge.async_disconnected()
                     except Exception:  # MQTT can be down during BLE loss.
-                        _LOGGER.debug(
+                        self._health_error(
+                            "mqtt_errors", "Unable to publish offline state",
+                        )
+                        _LOGGER.warning(
                             "Unable to publish BlueFire offline state",
                             exc_info=True,
                         )
             if not self._closed and not self._paused:
-                if self._session_healthy:
+                if self._session_healthy or (
+                    self._connection_record is not None
+                    and self._connection_record["connected_at"] is not None
+                ) or monotonic() < self._fast_reconnect_until:
                     delay = RECONNECT_MIN
-                self._reconnect_delay = delay
+                wait = delay
+                if delay == RECONNECT_MIN and (
+                    self._recovery_started is not None
+                ):
+                    wait = max(
+                        0, delay - (monotonic() - self._recovery_started),
+                    )
+                self._reconnect_delay = wait
                 self._phase = "retry_wait"
                 if self._connection_record is not None:
-                    self._connection_record["retry_delay_s"] = delay
-                self._retry_task = asyncio.create_task(asyncio.sleep(delay))
+                    self._connection_record["retry_delay_s"] = wait
+                    if self.incidents is not None:
+                        self.incidents.session_update(self._connection_record)
+                self._retry_started = monotonic()
+                self._retry_advertisement.clear()
+                self._retry_task = asyncio.create_task(asyncio.sleep(wait))
+                advertised = asyncio.create_task(
+                    self._retry_advertisement.wait()
+                )
                 try:
+                    done, _ = await asyncio.wait(
+                        (self._retry_task, advertised),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if advertised in done and not (
+                        self._closed or self._paused
+                    ):
+                        self._retry_task.cancel()
+                        await asyncio.gather(
+                            self._retry_task, return_exceptions=True,
+                        )
+                        remaining = max(
+                            0, min(wait, RECONNECT_MIN)
+                            - (monotonic() - self._retry_started),
+                        )
+                        self._reconnect_delay = remaining
+                        self._retry_task = asyncio.create_task(
+                            asyncio.sleep(remaining)
+                        )
+                        delay = RECONNECT_MIN
                     await self._retry_task
                 except asyncio.CancelledError:
                     current_task = asyncio.current_task()
@@ -704,7 +1019,25 @@ class BlueFireReceiver:
                 else:
                     delay = min(delay * 2, RECONNECT_MAX)
                 finally:
+                    for task in (self._retry_task, advertised):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(
+                        self._retry_task, advertised, return_exceptions=True,
+                    )
                     self._retry_task = None
+
+    def async_advertisement(self) -> None:
+        """Wake a backed-off retry without disturbing a live BLE attempt."""
+        if self._closed or self._paused:
+            return
+        self._fast_reconnect_until = monotonic() + FAST_RECONNECT_WINDOW
+        if (
+            self._retry_task is not None and not self._retry_task.done()
+            and not self._retry_advertisement.is_set()
+        ):
+            self._connection_event("retry_woken", "Connectable advertisement")
+            self._retry_advertisement.set()
 
     def stop(self) -> None:
         """Stop retries and interrupt an active BLE session."""
@@ -831,6 +1164,27 @@ class BlueFireReceiver:
                 )
 
     async def _async_receive_session(self) -> None:
+        link_lost = asyncio.Event()
+        session = asyncio.create_task(
+            self._async_receive_until_disconnect(link_lost)
+        )
+        disconnected = asyncio.create_task(link_lost.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (session, disconnected), return_when=asyncio.FIRST_COMPLETED,
+            )
+            if disconnected in done and not session.done():
+                session.cancel()
+            await session
+        finally:
+            for task in (session, disconnected):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(session, disconnected, return_exceptions=True)
+
+    async def _async_receive_until_disconnect(
+        self, link_lost: asyncio.Event,
+    ) -> None:
         self._phase = "locating_device"
         device = bluetooth.async_ble_device_from_address(
             self.hass, self.address, connectable=True
@@ -862,6 +1216,13 @@ class BlueFireReceiver:
                     "ble_disconnected",
                     "BLE cleanup" if cleanup_started else "BLE link lost",
                 )
+            if not cleanup_started and client is self._client:
+                self._recovery_started = monotonic()
+                self._connected = False
+                self._session_ended.set()
+                if self.health is not None:
+                    self.health.notify()
+                link_lost.set()
 
         self._phase = "connecting"
         try:
@@ -883,9 +1244,15 @@ class BlueFireReceiver:
                 f"(limit: {CONNECTION_TIMEOUT} seconds)"
             ) from err
         self._client = client
+
+        def received(characteristic, data) -> None:
+            if not cleanup_started and self._client is client:
+                self._notification_received(characteristic, data)
+
         started = []
         startup_task: asyncio.Task | None = None
         poll_task: asyncio.Task | None = None
+        maintenance_task: asyncio.Task | None = None
         try:
             self._phase = "validating_services"
             self._connection_path = _connection_path(client)
@@ -991,6 +1358,7 @@ class BlueFireReceiver:
             self._notification_times.clear()
             self._overflow.clear()
             self._reconnect_event.clear()
+            self._pending_restores.clear()
             self._pause_event.clear()
             self._last_valid_packet = None
             self._receive_started = monotonic()
@@ -1000,7 +1368,7 @@ class BlueFireReceiver:
                 await self._async_gatt_operation(
                     "start_notify",
                     lambda: client.start_notify(
-                        characteristic, self._notification_received
+                        characteristic, received
                     ),
                     BLE_OPERATION_TIMEOUT, characteristic=characteristic,
                 )
@@ -1010,24 +1378,58 @@ class BlueFireReceiver:
                 len(notify_uuids),
             )
             self._connected = True
+            self._publications.clear()
+            self._publication_ready.clear()
+            self._publishing = None
+            self._publisher_task = asyncio.create_task(
+                self._async_publish_pending(), name="BlueFire MQTT reports",
+            )
             self._session_ended = asyncio.Event()
             self._connection_event("connected")
+            if self.health is not None:
+                self.health.notify()
 
             async def maintain_session(startup: J1708Startup) -> None:
-                nonlocal poll_task
+                nonlocal poll_task, maintenance_task
                 self._phase = "startup"
-                await startup.run()
+                try:
+                    async with asyncio.timeout(STARTUP_TIMEOUT):
+                        await startup.run(identify=False)
+                except TimeoutError as err:
+                    raise StartupError(
+                        "Startup exceeded total deadline "
+                        f"({STARTUP_TIMEOUT} seconds) during {startup.stage}"
+                    ) from err
                 self._phase = "receiving"
                 self._session_healthy = True
                 self._connection_event("startup_ready")
                 poll_task = asyncio.create_task(
                     self._async_poll(), name="BlueFire J1708 polling"
                 )
+                maintenance_task = asyncio.create_task(
+                    self._async_maintenance(startup),
+                    name="BlueFire subscription maintenance",
+                )
                 _LOGGER.info(
                     "BlueFire J1708 startup complete; "
                     "starting read-only probes"
                 )
-                await startup.keepalive()
+                while True:
+                    try:
+                        await startup.keepalive()
+                    except (
+                        StartupError, BleakError, OSError, TimeoutError,
+                    ) as err:
+                        if not self._receive_is_recent():
+                            raise
+                        detail = str(err) or type(err).__name__
+                        self._health_error("connection_errors", detail)
+                        self._record_incident("optional_probe_failed")
+                        _LOGGER.warning(
+                            "BlueFire optional probe failed, but valid "
+                            "traffic resumed; retaining session: %s", detail,
+                        )
+                        await asyncio.sleep(RECONNECT_MIN)
 
             if self._startup is not None and self.j1708_startup:
                 startup_task = asyncio.create_task(
@@ -1043,6 +1445,14 @@ class BlueFireReceiver:
                 if poll_task is not None and poll_task.done():
                     poll_task.result()
                     raise BleakError("BlueFire J1708 polling stopped")
+                if maintenance_task is not None and maintenance_task.done():
+                    maintenance_task.result()
+                    raise BleakError(
+                        "BlueFire subscription maintenance stopped"
+                    )
+                if self._publisher_task.done():
+                    self._publisher_task.result()
+                    raise HomeAssistantError("BlueFire MQTT worker stopped")
                 if self._overflow.is_set():
                     raise BleakError("BlueFire receive queue overflow")
                 if self._reconnect_event.is_set():
@@ -1067,6 +1477,9 @@ class BlueFireReceiver:
                         waiting.add(startup_task)
                     if poll_task is not None:
                         waiting.add(poll_task)
+                    if maintenance_task is not None:
+                        waiting.add(maintenance_task)
+                    waiting.add(self._publisher_task)
                     done, pending = await asyncio.wait(
                         waiting,
                         timeout=1,
@@ -1074,6 +1487,8 @@ class BlueFireReceiver:
                     )
                     pending.discard(startup_task)
                     pending.discard(poll_task)
+                    pending.discard(maintenance_task)
+                    pending.discard(self._publisher_task)
                     for task in pending:
                         task.cancel()
                     if pending:
@@ -1130,6 +1545,14 @@ class BlueFireReceiver:
                 if paused in done and paused.result():
                     raise _ReceiverPaused
             raise BleakError("BlueFire Bluetooth connection lost")
+        except asyncio.CancelledError:
+            if link_lost.is_set() and not self._closed and not self._paused:
+                reason = "BlueFire Bluetooth connection lost"
+                if self._startup is not None and not self._startup.ready:
+                    self._startup.error = reason
+                    self._startup.stage = "failed"
+                raise BleakError(reason) from None
+            raise
         except (StartupError, BleakError, OSError, TimeoutError) as err:
             if self._startup is not None and (
                 isinstance(err, StartupError) or not self._startup.ready
@@ -1156,13 +1579,28 @@ class BlueFireReceiver:
             self._remember_disconnect(
                 "paused" if paused else "disconnected", reason
             )
+            recovering = not self._closed and not self._paused
+            if recovering and self._recovery_started is None:
+                self._recovery_started = monotonic()
             cleanup_started = True
             self._phase = "cleanup"
             self._connected = False
             self._session_ended.set()
+            if self.health is not None:
+                self.health.notify()
             if startup_task is not None:
                 startup_task.cancel()
                 await asyncio.gather(startup_task, return_exceptions=True)
+            if maintenance_task is not None:
+                maintenance_task.cancel()
+                await asyncio.gather(maintenance_task, return_exceptions=True)
+            if self._publisher_task is not None:
+                self._publisher_task.cancel()
+                await asyncio.gather(
+                    self._publisher_task, return_exceptions=True,
+                )
+                self._publisher_task = None
+            self._publications.clear()
             if self._startup is not None:
                 self._startup.disconnected()
             if poll_task is not None:
@@ -1174,7 +1612,10 @@ class BlueFireReceiver:
                 ))
             self._decoder.reset()
             self._control_decoder.reset()
-            for characteristic in reversed(started):
+            # Disconnect already removes subscriptions. Avoid serial CCCD
+            # writes to a lost or unresponsive link during automatic recovery.
+            notifications = reversed(started) if not recovering else ()
+            for characteristic in notifications:
                 try:
                     await self._async_gatt_operation(
                         "stop_notify",
@@ -1276,6 +1717,9 @@ class BlueFireReceiver:
         self._previous_notification_time = observed
         if bodies:
             self._last_valid_packet = monotonic()
+            self._fast_reconnect_until = (
+                self._last_valid_packet + FAST_RECONNECT_WINDOW
+            )
         if self._startup is not None and self._startup.ready:
             for body in bodies:
                 self._collect_read_report(body)
@@ -1314,8 +1758,50 @@ class BlueFireReceiver:
             "data": message.data.hex(), **decoded,
         }
 
-    async def _async_publish_report(self, action):
-        processing = self._processing
+    async def _async_publish_pending(self):
+        while True:
+            await self._publication_ready.wait()
+            while self._publications:
+                _, (action, observed, context) = self._publications.popitem(
+                    last=False,
+                )
+                if monotonic() - observed >= RECEIVE_SILENCE_TIMEOUT:
+                    self._publication_dropped()
+                    continue
+                self._publishing = context
+                failed = await self._async_publish_report(action)
+                self._publishing = None
+                if failed:
+                    await asyncio.sleep(RECONNECT_MIN)
+            self._publication_ready.clear()
+
+    def _publication_dropped(self):
+        self._publication_drops += 1
+        self._health_error(
+            "mqtt_errors", "MQTT report backlog: old report discarded",
+        )
+        if self._publication_drops == 1 or self._publication_drops % 128 == 0:
+            _LOGGER.warning(
+                "BlueFire MQTT backlog discarded %d old reports; "
+                "BLE reception continues", self._publication_drops,
+            )
+            self._record_incident("mqtt_backlog")
+
+    async def _async_publish_report(self, action, *, key=None):
+        if key is not None and self._publisher_task is not None:
+            if (
+                key not in self._publications
+                and len(self._publications) >= 128
+            ):
+                self._publications.popitem(last=False)
+                self._publication_dropped()
+            self._publications[key] = (
+                action, monotonic(), deepcopy(self._processing) or {},
+            )
+            self._publication_ready.set()
+            return False
+        failed = False
+        processing = self._publishing
         started = monotonic()
         if processing is not None:
             processing.update({
@@ -1324,16 +1810,40 @@ class BlueFireReceiver:
                 "publish_started_at": datetime.now(timezone.utc).isoformat(),
             })
         try:
-            await action()
+            async with asyncio.timeout(MQTT_PUBLISH_TIMEOUT):
+                await action()
+            if self._connection_record is not None and (
+                self._connection_record.get("first_published_at") is None
+            ):
+                self._connection_event("first_published")
+        except (HomeAssistantError, OSError, TimeoutError) as err:
+            failed = True
+            detail = str(err) or type(err).__name__
+            if processing is not None:
+                processing["publish_status"] = "failed"
+            self._health_error("mqtt_errors", detail)
+            self._record_incident("mqtt_publish_failure")
+            _LOGGER.warning(
+                "BlueFire MQTT report failed; BLE reception continues: %s",
+                detail,
+            )
         finally:
             if processing is not None:
                 processing.update({
                     "publish_elapsed_s": round(monotonic() - started, 4),
                     "publish_status": (
                         "failed"
-                        if sys.exception() is not None else "completed"
+                        if failed or sys.exception() is not None
+                        else "completed"
                     ),
                 })
+        return failed
+
+    def _first_data(self):
+        if self._connection_record is not None and (
+            self._connection_record.get("first_data_at") is None
+        ):
+            self._connection_event("first_data")
 
     async def _async_process_body(self, body: bytes) -> None:
         try:
@@ -1358,6 +1868,11 @@ class BlueFireReceiver:
                     handled = True
                 else:
                     handled = self._startup.receive(message)
+                if message.command == 155 and message.data == b"\x00":
+                    self._health_error(
+                        "connection_errors", "Adapter rejected a PID filter",
+                    )
+                    self._record_incident("subscription_rejected")
                 if handled and message.command != 255:
                     await asyncio.sleep(0)
                     return
@@ -1365,6 +1880,8 @@ class BlueFireReceiver:
                 self._startup.discarded_reports += 1
                 return
         if isinstance(message, PgnReport):
+            self._first_data()
+            self.bridge.report_received(message)
             self._session_healthy = True
             if self.health is not None:
                 self.health.count("pgn_reports")
@@ -1373,22 +1890,49 @@ class BlueFireReceiver:
                 self.health.data_seen()
             await self._async_publish_report(
                 lambda: self.bridge.async_process_pgn_report(message),
+                key=("pgn", message.source_address,
+                     message.pgn, message.data_page),
             )
         elif isinstance(message, J1587Report):
+            self._first_data()
+            self.bridge.report_received(message)
+            key = (message.mid, message.pid)
+            now = datetime.now(timezone.utc).isoformat()
+            if key not in self._observed_parameters:
+                if len(self._observed_parameters) >= 512:
+                    del self._observed_parameters[
+                        next(iter(self._observed_parameters))
+                    ]
+                self._observed_parameters[key] = {
+                    "mid": message.mid, "pid": message.pid,
+                    "first_seen": now, "reports": 0,
+                }
+            observed = self._observed_parameters[key]
+            observed["last_seen"] = now
+            observed["reports"] += 1
+            observed["session_started_at"] = (
+                self._connection_record["started_at"]
+                if self._connection_record is not None else None
+            )
+            if self.incidents is not None:
+                self.incidents.observe_parameter(message.mid, message.pid)
             self._session_healthy = True
             if self.health is not None:
                 self.health.count("j1587_reports")
                 self.health.data_seen()
             await self._async_publish_report(
                 lambda: self.bridge.async_process_j1587(message),
+                key=("j1587", message.mid, message.pid),
             )
         elif isinstance(message, ObdReport):
+            self._first_data()
             self._session_healthy = True
             if self.health is not None:
                 self.health.count("obd_reports")
                 self.health.data_seen()
             await self._async_publish_report(
                 lambda: self.bridge.async_process_obd_report(message),
+                key=("obd", message.source, message.mode, message.pid),
             )
         elif isinstance(message, AdapterMessage):
             if message.command == 255:

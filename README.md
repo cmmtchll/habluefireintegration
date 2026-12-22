@@ -76,6 +76,7 @@ passive advertisement tracking. Turning it on resumes connection attempts.
 **Reconnect Bluetooth** releases the current connection and starts a fresh
 attempt, including during retry backoff; it does not reset adapter firmware.
 Bluetooth actions and diagnostic captures are blocked while the switch is off.
+The passive `bluefire.discover_adapter` action remains available offline.
 
 Buttons expose the eight named vehicle reads, **Inspect adapter**, **Capture
 notifications** (20 seconds), **Preview MQTT cleanup**, and **Clean up old MQTT
@@ -84,6 +85,10 @@ opt-in, ready J1708 startup. Captures update the diagnostic capture summary;
 inspection updates the GATT inventory available in downloaded diagnostics.
 Configurable PID/MID reads remain available as the `bluefire.read_parameter`
 action.
+`bluefire.discover_adapter` returns observed controllers/parameters, known
+read/action capabilities, and cached adapter state. It defaults to no BLE
+requests; opt-in active discovery uses bounded allowlisted reads without
+reconnecting or changing settings. See [capability discovery](docs/j1708.md#capability-discovery-action).
 
 **Cleanup deletes retained MQTT entities.** Let the vehicle report first, press
 the preview button, and inspect its `result` attribute before pressing cleanup.

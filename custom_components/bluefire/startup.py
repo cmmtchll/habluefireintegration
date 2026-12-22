@@ -76,6 +76,7 @@ class J1708Startup:
         self.j1708_available: bool | None = None
         self.subscriptions_sent = 0
         self.identification_requests_sent = 0
+        self.subscription_rejections = 0
         self.discarded_reports = 0
         self.keepalive_requests = 0
         self.keepalive_responses = 0
@@ -96,6 +97,7 @@ class J1708Startup:
             "j1708_available": self.j1708_available,
             "subscriptions_sent": self.subscriptions_sent,
             "identification_requests_sent": self.identification_requests_sent,
+            "subscription_rejections": self.subscription_rejections,
             "discarded_reports": self.discarded_reports,
             "error": self.error,
             "keepalive": {
@@ -135,6 +137,13 @@ class J1708Startup:
             self._heartbeat.set()
             return True
         if message.command == 155 and message.data == b"\x00":
+            if self.ready:
+                self.subscription_rejections += 1
+                _LOGGER.warning(
+                    "BlueFire rejected a PID filter; retaining ready "
+                    "receive session and reporting incomplete coverage"
+                )
+                return True
             raise StartupError("Adapter rejected a J1708 PID subscription")
         if (
             message.command == self.expected_command
@@ -195,6 +204,10 @@ class J1708Startup:
             raise StartupError("Cannot ping before startup completes")
         while True:
             await asyncio.sleep(KEEPALIVE_INTERVAL)
+            if self._is_receiving is not None and self._is_receiving():
+                # Valid adapter traffic already proves liveness. An optional
+                # GATT probe must not destabilize a working receive session.
+                continue
             self.keepalive_requests += 1
             try:
                 # Keep the ready stage so telemetry continues during the probe.
@@ -225,7 +238,19 @@ class J1708Startup:
             self.keepalive_consecutive_timeouts = 0
             self.last_keepalive_available = result == b"\x01"
 
-    async def run(self) -> None:
+    async def async_identify(self) -> None:
+        """Request optional identities without gating report readiness."""
+        if not self.ready:
+            raise StartupError("J1708 startup is not ready")
+        for parameter in IDENTIFICATION_PARAMETERS[
+            self.identification_requests_sent:
+        ]:
+            await self._write(
+                pid_subscription(parameter.pid, on_request=True)
+            )
+            self.identification_requests_sent += 1
+
+    async def run(self, *, identify=True) -> None:
         """Negotiate, authenticate, subscribe and start reports."""
         try:
             async with asyncio.timeout(STEP_TIMEOUT):
@@ -291,12 +316,8 @@ class J1708Startup:
                 self.subscriptions_sent += 1
             await self._ack("start_reports", b"\x99\x01")
             self.stage = "ready"
-            # Accept immediate replies without waiting for optional ECU data.
-            for parameter in IDENTIFICATION_PARAMETERS:
-                await self._write(
-                    pid_subscription(parameter.pid, on_request=True)
-                )
-                self.identification_requests_sent += 1
+            if identify:
+                await self.async_identify()
         except (StartupError, TimeoutError) as err:
             self.error = (
                 f"Timed out during {self.stage}"

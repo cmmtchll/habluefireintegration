@@ -63,10 +63,27 @@ Version 0.9.7 automatically retains an entry-local journal of the latest **10
 incidents**, capped at **512 KiB**, in Home Assistant's `.storage` directory.
 `incident_history` in diagnostics includes that journal even when BLE is offline.
 It survives entry reloads and HA restarts and is deleted on entry removal.
-Atomic writes are coalesced on a one-second delay outside BLE callbacks;
+Atomic incident/session writes are coalesced on a one-second delay;
 orderly unload and shutdown flush pending changes. An abrupt power loss can
-lose pending evidence, normally about one second. Storage failures are surfaced
+lose pending evidence, normally about one second for failures/session changes
+and up to one minute for parameter-observation updates. Storage failures surface
 through Home Assistant storage logging or propagated exceptions.
+
+The same byte-limited journal also retains **50 compact session timelines**,
+**20 grouped outages**, up to **512 observed MID/PID pairs**, the last validated
+startup summary, and the latest active discovery's progress/errors. Repeated
+offline failures increment the current outage rather than overwriting its
+original cause. An outage closes on the first successful telemetry publication,
+not merely on BLE subscription or startup readiness. Session records distinguish
+first valid telemetry received from first successful publication. A later
+failure opens a new outage. If that first-publication recovery fails again
+within 60 seconds, it reopens the existing outage and increments
+`brief_recoveries`, preserving the original cause across repeated short bursts.
+First publication is a provisional recovery marker, not proof of stability.
+Parameter observations store IDs, counts, and first/last-seen times, not values.
+Discovery persistence excludes returned values, VINs, and raw responses.
+Observation updates cannot postpone a pending incident save, and an incident
+expedites a pending observation save. These fields survive reloads/restarts.
 
 Framing errors, queue overflow, stalled/failed writes and connection failures
 freeze up to **32 preceding notifications** and **8 following notifications**.
@@ -107,14 +124,68 @@ traffic twice, publish extra MQTT data, or change telemetry availability.
 
 Receiver snapshots include the latest **20 connection events** with UTC
 timestamps and failure reasons. Connection establishment has a **30-second**
-deadline; timeouts are explicit and use normal reconnect backoff.
+deadline. Once subscribed, J1708 negotiation/report setup has a separate
+**30-second total deadline**, in addition to its per-exchange deadlines.
+Heartbeats cannot keep a stalled startup running indefinitely.
+
+### Recovery timing
+
+The receiver retries indefinitely, including after days or weeks without the
+adapter. Recovery uses two modes:
+
+| Mode | Policy |
+| --- | --- |
+| Recently active | Two-second retry budget for two minutes after a connection, valid packet, or fresh connectable advertisement |
+| Long absence | Failed attempts back off from 2 seconds to periodic 60-second checks; a fresh connectable advertisement wakes the wait |
+
+Advertisements wake only this receiver's retry wait. They never interrupt an
+active attempt or subscribed session, create parallel connections, or override
+the disabled Bluetooth switch. Even an advertisement arriving early in a
+long backoff is remembered, while preserving a two-second minimum retry gap.
+Re-enabling Bluetooth resets inherited backoff.
+
+A live BLE disconnect callback immediately marks transport disconnected and
+interrupts pending GATT/MQTT work instead of waiting for that work's timeout.
+Callbacks from an old client cannot feed notifications into a new session.
+Automatic recovery disconnects directly instead of issuing serial unsubscribe
+writes to a failed link. The BLE disconnect itself retains its five-second
+cleanup deadline: starting a second connection before releasing the first
+would risk more churn. Offline MQTT publication gets a one-second budget;
+failure is logged/counted and does not indefinitely block BLE recovery.
+Cleanup time counts toward the two-second retry budget, not in addition to it.
+Intentional pause/stop still performs orderly unsubscribe/disconnect.
+
+**Two seconds is a retry-scheduling target, not a guarantee of restored
+telemetry.** BLE establishment, backend cleanup, required startup exchanges,
+and ECU reporting add time. Silent links without a disconnect callback still
+use the 30-second valid-packet watchdog. The establishment and startup deadlines
+are separate; they are not a combined 30-second cold-start guarantee.
+Radio/adapter/backend faults can prevent either target. A hardware soak test
+must establish actual outage duration and sustained connectivity; synthetic
+tests do not establish that observed connection flapping is fixed.
+
+Bluetooth connection state changes notify native sensors immediately rather
+than waiting for their 15-second polling interval. Existing history exports
+can therefore lag the receiver's actual connect/disconnect timestamps.
+
+The commissioning goals remain **1-2 seconds end-to-end recovery** after a
+brief active-session interruption and **5-30 seconds to first fresh telemetry**
+after a long absence, with a powered, reachable adapter and responding ECU.
+Those are not established by the retry changes alone. Measure actual report
+gaps across repeated ignition cycles, verify no integration-induced flapping
+during sustained operation, and verify automatic return after an extended
+power-off period without a toggle/reload/reconnect action. Record BLE link,
+startup-ready and first-fresh-report times separately. Do not count heartbeat
+reception, a brief telemetry burst, or a passing synthetic test as meeting
+these end-to-end goals.
 
 `connection_history` is an in-memory ring of the last **10 attempts**, including
 the current one. Each record contains attempt/start/connected/ready/end times,
 disconnect reason, and scheduled retry delay.
 
 The current snapshot also exposes the session `phase`, the BLE client's
-`client_connected` flag, and the last ten `gatt_operations`. Each operation
+`client_connected` flag, `fast_reconnect_remaining_s`, `startup_timeout_s`,
+and the last ten `gatt_operations`. Each operation
 records its characteristic, command/length when writing, queued/start/completion
 times, status, elapsed time (including lock waits), and up to three exception
 causes with messages capped at 512 characters. Write payloads are never retained.
@@ -181,8 +252,32 @@ session just because its recoverable errors accumulate. **30 seconds without
 any checksum-valid packet** still triggers reconnect, even if malformed
 notifications continue.
 Startup keeps its per-exchange deadlines and accepts only checksum-verified
-responses matching the expected command. Explicit authentication/subscription
-rejection, queue overflow, and actual BLE loss remain fail-closed.
+responses matching the expected command. Authentication rejection, subscription
+rejection before readiness, receive-queue overflow, and actual BLE loss remain
+fail-closed. A rejected filter after readiness is logged, counted, and persisted
+as incomplete parameter coverage rather than killing other working filters.
+
+An isolated passive-filter restore failure while valid traffic is recent is
+returned as an action error and queued for serialized repair. Repair failures
+back off up to 60 seconds; they do not themselves disconnect a receiving link.
+Diagnostics expose pending PIDs, attempt counts, and errors. Genuine link loss
+and the silence watchdog still recover a dead connection. Repairs run before
+optional identification. Identity requests are deferred until five seconds
+after readiness and are not repeated after successful submission during the
+same entry runtime; explicit reads/discovery can refresh them.
+If valid traffic resumes while an already-started optional liveness probe fails,
+that failed probe is recorded without tearing down the recovered receive stream.
+
+MQTT publishing has a separate bounded worker. It coalesces pending reports to
+the latest received value per protocol/controller/parameter, caps the backlog at
+128 keys, and drops queued reports older than 30 seconds. Capacity/age drops,
+broker failures, and 15-second publication timeouts are visible in counters,
+warnings, and incident context; failed publications are not reported as success.
+After a failure the worker waits two seconds before its next queued report.
+BLE framing, control replies, reads, and receipt timestamps continue independently
+of a slow/down broker. Cleanup protects received signals even if their MQTT
+publication is still queued. This is not a lossless raw-report archive: intermediate
+values can be coalesced, and overload discards oldest pending keys.
 
 Checksum-valid J1587 reports are also validated before publication or telemetry
 health updates. Invalid MIDs, value widths, or truncated PID 194 entries are
